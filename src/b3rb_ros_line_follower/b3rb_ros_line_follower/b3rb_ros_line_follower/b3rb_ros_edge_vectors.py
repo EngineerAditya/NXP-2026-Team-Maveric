@@ -1,0 +1,413 @@
+# Copyright 2024-2026 NXP
+# Copyright 2016 Open Source Robotics Foundation, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# ---------------------------------------------------------------------------
+# Lane perception for the B3RB buggy.
+#
+# Pipeline:
+#   1. Inverse Perspective Mapping (IPM). The ground-to-image homography is built
+#      directly from the camera intrinsics (/camera/camera_info), the fixed
+#      mounting height and the zero camera pitch. The result is a metrically
+#      correct bird's-eye view (BEV) in which each pixel maps to a known
+#      (forward, lateral) point on the ground plane.
+#   2. Border detection. The black lane borders are isolated by thresholding dark
+#      pixels; the white road and the light-grey ground are too close in
+#      brightness to segment the road region directly.
+#   3. Corridor tracking. Starting at the rover's lateral position, each BEV row
+#      is scanned outward to the first border on either side and the midpoint is
+#      followed upward, row by row. This tracks curves naturally, and a dark
+#      object in the path stops the corridor and is reported as an obstacle
+#      distance. Perception stays obstacle-tolerant; avoidance is handled by the
+#      downstream controller.
+#   4. Output. The tracked centreline is fit with a polynomial, smoothed across
+#      frames and sampled at fixed forward distances to publish a quadratic
+#      BezierTrajectory (body frame: x forward, y left), a lane-confidence value
+#      and an intersection flag.
+# ---------------------------------------------------------------------------
+
+import math
+import numpy as np
+import cv2
+
+import rclpy
+from rclpy.node import Node
+from sensor_msgs.msg import CompressedImage, CameraInfo
+from std_msgs.msg import Float32, Bool, String
+from synapse_msgs.msg import BezierTrajectory, BezierCurve
+
+QOS_PROFILE_DEFAULT = 10
+
+# Fallback camera intrinsics, used only until the first /camera/camera_info.
+DEFAULT_FX = 277.19135284
+DEFAULT_FY = 277.19135284
+DEFAULT_CX = 160.0
+DEFAULT_CY = 120.0
+
+# Bird's-eye-view window on the ground plane (metres / pixels).
+D_NEAR = 0.45     # nearest ground distance the camera can see (bottom image row)
+D_FAR  = 2.20     # farthest usable distance; beyond this upright objects smear
+L_MAX  = 1.00     # lateral half-width covered by the BEV
+BEV_W  = 240      # BEV width  (px)
+BEV_H  = 360      # BEV height (px)
+
+# Forward distances (m) at which the centreline is sampled for the output curve.
+# All must be strictly less than D_FAR.
+SAMPLE_D = (0.60, 1.00, 1.50)
+
+
+class EdgeVectorsPublisher(Node):
+    def __init__(self):
+        super().__init__('edge_vectors_publisher')
+
+        # Tunable parameters.
+        self.declare_parameter('camera_height_m', 0.196)   # camera height above ground (m); tune until a straight road's borders are vertical in the BEV
+        self.declare_parameter('dark_thresh', 50)         # intensity at/below which a pixel is a border or obstacle (0-255)
+        self.declare_parameter('alpha_poly', 0.42)         # centreline EMA weight for the newest frame (0 = frozen, 1 = no smoothing)
+        self.declare_parameter('min_track_rows', 8)        # minimum tracked rows required to accept a fit
+        self.declare_parameter('obstacle_min_width_px', 2.5) # corridor narrower than this (px) is treated as blocked
+        self.declare_parameter('intersection_width_factor', 1.9)  # width-ratio junction threshold (reserved for tuning)
+        self.declare_parameter('intersection_confirm', 4)  # consecutive open-road frames before the intersection flag latches
+        self.declare_parameter('default_turn_intent', 'straight')  # branch preference at junctions until /turn_intent overrides it
+        self.turn_intent = self.get_parameter('default_turn_intent').value
+
+        # BEV pixels per metre, derived from the window definition above.
+        self.px_per_m_x = BEV_W / (2.0 * L_MAX)
+        self.px_per_m_y = BEV_H / (D_FAR - D_NEAR)
+
+        # IPM homography and FOV mask; rebuilt whenever the intrinsics change.
+        self.fx, self.fy = DEFAULT_FX, DEFAULT_FY
+        self.cx, self.cy = DEFAULT_CX, DEFAULT_CY
+        self.M_img2bev = None
+        self.fov_mask = None
+        self._build_ipm()
+
+        # Temporal state.
+        self.ema_fit = None            # EMA-smoothed centreline polynomial
+        self._intersection_count = 0   # hysteresis counter for the intersection flag
+
+        # Subscriptions.
+        self.create_subscription(CompressedImage, '/camera/image_raw/compressed',
+                                 self.camera_image_callback, QOS_PROFILE_DEFAULT)
+        self.create_subscription(CameraInfo, '/camera/camera_info',
+                                 self.camera_info_callback, QOS_PROFILE_DEFAULT)
+        self.create_subscription(String, '/turn_intent',
+                                 self.turn_intent_callback, QOS_PROFILE_DEFAULT)
+
+        # Publishers consumed by the controller.
+        self.pub_traj  = self.create_publisher(BezierTrajectory, '/bezier_trajectory', QOS_PROFILE_DEFAULT)
+        self.pub_conf  = self.create_publisher(Float32, '/lane_confidence', QOS_PROFILE_DEFAULT)
+        self.pub_inter = self.create_publisher(Bool, '/intersection_detected', QOS_PROFILE_DEFAULT)
+        # Debug publishers.
+        self.pub_obstacle = self.create_publisher(Float32, '/debug/obstacle_distance', QOS_PROFILE_DEFAULT)
+        self.pub_curv     = self.create_publisher(Float32, '/debug/lane_curvature', QOS_PROFILE_DEFAULT)
+        self.pub_head     = self.create_publisher(Float32, '/debug/lane_heading', QOS_PROFILE_DEFAULT)
+        self.pub_bev_img  = self.create_publisher(CompressedImage, '/debug_images/vector_image/compressed', QOS_PROFILE_DEFAULT)
+        self.pub_mask_img = self.create_publisher(CompressedImage, '/debug_images/thresh_image/compressed', QOS_PROFILE_DEFAULT)
+
+        self.get_logger().info('EdgeVectorsPublisher (physics-IPM corridor tracker) ready.')
+
+    # ------------------------------------------------------------------
+    # IPM construction
+    # ------------------------------------------------------------------
+    def _build_ipm(self):
+        """Build the image->BEV homography and the valid-FOV mask from the current intrinsics."""
+        H = float(self.get_parameter('camera_height_m').value)
+        # Ground (L, D) -> image (u, v) for a pinhole at height H, zero pitch:
+        #   u = cx - fx * L / D,   v = cy + fy * H / D
+        Hg = np.array([[-self.fx, self.cx, 0.0],
+                       [0.0,      self.cy, self.fy * H],
+                       [0.0,      1.0,     0.0]], dtype=np.float64)
+        # BEV pixel (bx, by) -> ground (L, D).
+        Aff = np.array([[-2.0 * L_MAX / (BEV_W - 1), 0.0, L_MAX],
+                        [0.0, -(D_FAR - D_NEAR) / (BEV_H - 1), D_FAR],
+                        [0.0, 0.0, 1.0]], dtype=np.float64)
+        M_bev2img = Hg @ Aff
+        self.M_img2bev = np.linalg.inv(M_bev2img)
+        # FOV mask: BEV pixels whose source pixel falls inside the real image.
+        probe = np.full((240, 320), 255, np.uint8)
+        self.fov_mask = cv2.warpPerspective(probe, self.M_img2bev, (BEV_W, BEV_H),
+                                             flags=cv2.INTER_NEAREST) > 0
+
+    def camera_info_callback(self, msg):
+        """Adopt the real intrinsics and rebuild the IPM if they differ from the current ones."""
+        fx, fy, cx, cy = msg.k[0], msg.k[4], msg.k[2], msg.k[5]
+        if fx <= 0.0:
+            return
+        if (abs(fx - self.fx) > 1e-3 or abs(fy - self.fy) > 1e-3 or
+                abs(cx - self.cx) > 1e-3 or abs(cy - self.cy) > 1e-3):
+            self.fx, self.fy, self.cx, self.cy = fx, fy, cx, cy
+            self._build_ipm()
+            self.get_logger().info(f'IPM rebuilt from camera_info: fx={fx:.1f} cx={cx:.1f} cy={cy:.1f}')
+
+    def turn_intent_callback(self, msg):
+        """Latch the requested branch direction ('left' / 'right' / 'straight')."""
+        self.turn_intent = msg.data.lower().strip()
+
+    # ------------------------------------------------------------------
+    # Geometry helpers
+    # ------------------------------------------------------------------
+    def _by_of_D(self, D):
+        """BEV row index for a forward distance D (m)."""
+        return int(round((D_FAR - D) * self.px_per_m_y))
+
+    def _L_of_bx(self, bx):
+        """Lateral offset in metres (positive = left) for a BEV column bx."""
+        return L_MAX - bx / self.px_per_m_x
+
+    # ------------------------------------------------------------------
+    # Core perception
+    # ------------------------------------------------------------------
+    def _corridor_track(self, wall, dark):
+        """Follow the drivable corridor's midline from the rover upward.
+
+        Each BEV row is scanned outward from the current centre column to the
+        first wall (a dark border, or the FOV edge) on either side, and the
+        midpoint becomes the next row's starting column.
+
+        Returns:
+            rows       : BEV row indices, near (bottom) to far (top)
+            centers    : corridor centre column at each row (px)
+            widths     : corridor width at each row (px)
+            obstacle_D : forward distance (m) of a dark object blocking the path,
+                         or None if the corridor was never blocked
+            lreal      : per row, True if the left wall was a real border (not the FOV edge)
+            rreal      : per row, True if the right wall was a real border
+        """
+        min_w = int(self.get_parameter('obstacle_min_width_px').value)
+        rows, centers, widths, lreal, rreal = [], [], [], [], []
+        cx = BEV_W // 2                      # the rover sits at the BEV centre column (L = 0)
+        obstacle_D = None
+        for by in range(BEV_H - 1, -1, -1):
+            if self.fov_mask[by].sum() < 6:  # skip the narrow near-apex rows
+                continue
+            c = min(max(cx, 1), BEV_W - 2)
+            wr = wall[by]
+            if dark[by, c]:                  # a solid object sits dead ahead in the corridor
+                obstacle_D = D_FAR - by / self.px_per_m_y
+                break
+            left = np.where(wr[:c])[0]
+            xl = (left[-1] + 1) if left.size else 0
+            right = np.where(wr[c + 1:])[0]
+            xr = (right[0] + c) if right.size else BEV_W - 1
+            w = xr - xl
+            if w < min_w:                    # corridor pinched shut -> stop tracking
+                if dark[by].any():
+                    obstacle_D = D_FAR - by / self.px_per_m_y
+                break
+            mid = (xl + xr) // 2
+            rows.append(by); centers.append(mid); widths.append(w)
+            # Record whether each side was bounded by a real border or just the FOV edge.
+            lreal.append(xl > 0 and bool(dark[by, xl - 1]))
+            rreal.append(xr < BEV_W - 1 and bool(dark[by, xr + 1]))
+            cx = mid
+        return rows, centers, widths, obstacle_D, lreal, rreal
+
+    def process_image(self, image):
+        """Run the full pipeline on one frame and return a result dict.
+
+        Keys: fit, samples, confidence, intersection, obstacle_D, curvature,
+        heading, plus bev/dark/rows/centers for debug rendering.
+        """
+        bev = cv2.warpPerspective(image, self.M_img2bev, (BEV_W, BEV_H), flags=cv2.INTER_LINEAR)
+        gray = cv2.cvtColor(bev, cv2.COLOR_BGR2GRAY)
+        t_dark = int(self.get_parameter('dark_thresh').value)
+        dark = gray < t_dark
+        wall = dark | (~self.fov_mask)       # the corridor scan stops at a border or the FOV edge
+
+        rows, centers, widths, obstacle_D, lreal, rreal = self._corridor_track(wall, dark)
+
+        result = {'fit': None, 'samples': None, 'confidence': 0.0,
+                  'intersection': False, 'obstacle_D': obstacle_D,
+                  'curvature': 0.0, 'heading': 0.0, 'bev': bev, 'dark': dark,
+                  'rows': rows, 'centers': centers}
+
+        min_rows = int(self.get_parameter('min_track_rows').value)
+        if len(rows) < min_rows:
+            self._intersection_count = 0
+            return result
+
+        r = np.array(rows, dtype=float)
+        c = np.array(centers, dtype=float)
+        w = np.array(widths, dtype=float)
+        # Weight near rows (large by) more heavily; their geometry is most reliable.
+        wgt = 1.0 + (r / BEV_H)
+        fit = np.polyfit(r, c, 2, w=wgt)
+
+        # Smooth the polynomial coefficients across frames.
+        alpha = float(self.get_parameter('alpha_poly').value)
+        if self.ema_fit is None:
+            self.ema_fit = fit
+        else:
+            self.ema_fit = alpha * fit + (1.0 - alpha) * self.ema_fit
+        fit = self.ema_fit
+        result['fit'] = fit
+
+        # Confidence = fraction of the D_NEAR..D_FAR range the corridor was tracked over.
+        tracked_D = (D_FAR - r.min() / self.px_per_m_y) - D_NEAR
+        result['confidence'] = float(np.clip(tracked_D / (D_FAR - D_NEAR), 0.0, 1.0))
+
+        # Intersection: the black borders vanish across the mid-distance band, i.e.
+        # the road opens out. This is keyed on real-border presence rather than raw
+        # width, because the triangular FOV already makes far rows wider than near
+        # rows even on a straight road.
+        lr = np.array(lreal, dtype=bool)
+        rr = np.array(rreal, dtype=bool)
+        midband = (r < BEV_H * 0.70) & (r > BEV_H * 0.30)
+        open_frac = float(np.mean(~(lr[midband] & rr[midband]))) if midband.sum() >= 4 else 0.0
+        if open_frac > 0.5:
+            self._intersection_count += 1
+        else:
+            self._intersection_count = max(0, self._intersection_count - 1)
+        result['intersection'] = self._intersection_count >= int(self.get_parameter('intersection_confirm').value)
+
+        # Do not sample the centreline beyond what was tracked, or past an obstacle.
+        max_D = D_FAR - r.min() / self.px_per_m_y
+        if obstacle_D is not None:
+            max_D = min(max_D, obstacle_D)
+
+        a, b, cc = fit
+        # Near-field heading from a local linear fit over the nearest ~0.5 m of
+        # centre points. The global parabola's slope near the rover is skewed by
+        # any curve further ahead, so it is estimated locally instead.
+        near_slope = None
+        by_near_lim = (D_FAR - (D_NEAR + 0.5)) * self.px_per_m_y
+        nsel = r >= by_near_lim
+        if int(nsel.sum()) >= 4:
+            near_slope = float(np.polyfit(r[nsel], c[nsel], 1)[0])
+
+        xf, yf, yawf = [], [], []
+        for i, D in enumerate(SAMPLE_D):
+            Dc = min(D, max(D_NEAR + 0.05, max_D - 0.05))
+            by = (D_FAR - Dc) * self.px_per_m_y
+            x_bev = a * by * by + b * by + cc
+            L = self._L_of_bx(x_bev)
+            # Optional lateral bias toward the commanded branch at a junction.
+            if result['intersection']:
+                if self.turn_intent == 'left':
+                    L += 0.20
+                elif self.turn_intent == 'right':
+                    L -= 0.20
+            dxdby = 2.0 * a * by + b
+            if i == 0 and near_slope is not None:      # use the local slope for the near heading
+                dxdby = near_slope
+            dL_dD = (self.px_per_m_y / self.px_per_m_x) * dxdby
+            yaw = math.atan(dL_dD)
+            xf.append(Dc); yf.append(L); yawf.append(yaw)
+        result['samples'] = (xf, yf, yawf)
+        result['heading'] = yawf[0]
+
+        # Path curvature at the near sample point (metric units).
+        by0 = (D_FAR - SAMPLE_D[0]) * self.px_per_m_y
+        d2 = 2.0 * a * (self.px_per_m_y ** 2 / self.px_per_m_x)
+        d1 = (self.px_per_m_y / self.px_per_m_x) * (2.0 * a * by0 + b)
+        result['curvature'] = float(d2 / (1.0 + d1 * d1) ** 1.5)
+        return result
+
+    # ------------------------------------------------------------------
+    # ROS callback
+    # ------------------------------------------------------------------
+    def camera_image_callback(self, message):
+        """Decode a camera frame, run perception and publish the trajectory + debug topics."""
+        image = cv2.imdecode(np.frombuffer(message.data, np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            self.get_logger().warn('image decode failed; skipping frame', throttle_duration_sec=2.0)
+            return
+        try:
+            res = self.process_image(image)
+        except Exception as e:
+            self.get_logger().error(f'process_image failed: {e}', throttle_duration_sec=2.0)
+            return
+
+        self.pub_conf.publish(Float32(data=float(res['confidence'])))
+        self.pub_inter.publish(Bool(data=bool(res['intersection'])))
+        self.pub_obstacle.publish(Float32(data=float(res['obstacle_D'] if res['obstacle_D'] else -1.0)))
+        self.pub_curv.publish(Float32(data=float(res['curvature'])))
+        self.pub_head.publish(Float32(data=float(res['heading'])))
+
+        now = self.get_clock().now()
+        sec, nsec = now.seconds_nanoseconds()
+        t_ns = sec * 1_000_000_000 + nsec
+        traj = BezierTrajectory()
+        traj.header.frame_id = 'base_link'
+        traj.header.stamp = now.to_msg()
+        traj.time_start = t_ns
+
+        if res['samples'] is not None:
+            xf, yf, yawf = res['samples']
+            # Exact quadratic Bezier through the three samples:
+            #   C0 = P(0), C2 = P(1), C1 = 2*P(0.5) - 0.5*(C0 + C2)
+            c0x, c0y = float(xf[0]), float(yf[0])
+            c2x, c2y = float(xf[2]), float(yf[2])
+            c1x = 2.0 * float(xf[1]) - 0.5 * (c0x + c2x)
+            c1y = 2.0 * float(yf[1]) - 0.5 * (c0y + c2y)
+            curve = BezierCurve()
+            curve.time_stop = t_ns + int(1e9)
+            curve.x = [c0x, c1x, c2x]
+            curve.y = [c0y, c1y, c2y]
+            curve.z = [0.0, 0.0, 0.0]
+            curve.yaw = [float(yawf[0]), float(yawf[1]), float(yawf[2])]
+            traj.curves.append(curve)
+        self.pub_traj.publish(traj)
+
+        self._publish_debug(res)
+
+    def _publish_debug(self, res):
+        """Render and publish the BEV overlay (borders red, centreline yellow, samples magenta)."""
+        bev = res['bev'].copy()
+        bev[res['dark'] & self.fov_mask] = (0, 0, 255)       # borders / obstacles in red
+        if res['fit'] is not None:
+            a, b, cc = res['fit']
+            for by in range(BEV_H):                          # centreline in yellow
+                x = int(a * by * by + b * by + cc)
+                if 0 <= x < BEV_W:
+                    bev[by, x] = (0, 255, 255)
+            if res['samples'] is not None:
+                for D in SAMPLE_D:                           # sample points in magenta
+                    by = self._by_of_D(D)
+                    if 0 <= by < BEV_H:
+                        x = int(a * by * by + b * by + cc)
+                        if 0 <= x < BEV_W:
+                            cv2.circle(bev, (x, by), 4, (255, 0, 255), -1)
+        txt = "conf=%.2f obs=%s int=%d" % (
+            res['confidence'],
+            ('%.2fm' % res['obstacle_D']) if res['obstacle_D'] else '-',
+            int(res['intersection']))
+        cv2.putText(bev, txt, (4, BEV_H - 6), cv2.FONT_HERSHEY_PLAIN, 0.9, (0, 255, 255), 1)
+        self._pub_img(self.pub_bev_img, bev)
+        self._pub_img(self.pub_mask_img, (res['dark'].astype(np.uint8) * 255))
+
+    def _pub_img(self, pub, img):
+        """JPEG-encode an OpenCV image and publish it as a CompressedImage."""
+        msg = CompressedImage()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.format = 'jpeg'
+        msg.data = cv2.imencode('.jpg', img)[1].tobytes()
+        pub.publish(msg)
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = EdgeVectorsPublisher()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
