@@ -74,6 +74,15 @@ class EdgeVectorsPublisher(Node):
         # Tunable parameters.
         self.declare_parameter('camera_height_m', 0.196)   # camera height above ground (m); tune until a straight road's borders are vertical in the BEV
         self.declare_parameter('dark_thresh', 50)         # intensity at/below which a pixel is a border or obstacle (0-255)
+        # Roof-shadow detector.  A hospital's overhanging roof throws a band of
+        # shade across the road that is darker than the white surface but much
+        # lighter than the black lane borders, so it needs its OWN threshold.
+        # Raising `dark_thresh` to 110 would find it too, but that same value is
+        # what defines the lane borders, so every shadow on the track would
+        # become a wall and the corridor would pinch shut.  Kept separate: the
+        # mask below is used only to report a distance, never for tracking.
+        self.declare_parameter('shadow_thresh', 110)      # intensity below which a pixel counts as roof shade
+        self.declare_parameter('shadow_span_frac', 0.6)   # fraction of the corridor a shadow must span to count as a band
         self.declare_parameter('alpha_poly', 0.42)         # centreline EMA weight for the newest frame (0 = frozen, 1 = no smoothing)
         self.declare_parameter('min_track_rows', 8)        # minimum tracked rows required to accept a fit
         self.declare_parameter('obstacle_min_width_px', 2.5) # corridor narrower than this (px) is treated as blocked
@@ -113,6 +122,15 @@ class EdgeVectorsPublisher(Node):
         self.pub_obstacle = self.create_publisher(Float32, '/debug/obstacle_distance', QOS_PROFILE_DEFAULT)
         self.pub_curv     = self.create_publisher(Float32, '/debug/lane_curvature', QOS_PROFILE_DEFAULT)
         self.pub_head     = self.create_publisher(Float32, '/debug/lane_heading', QOS_PROFILE_DEFAULT)
+        # Road geometry beside the rover: "left_m|right_m|width_m|n_rows".
+        # The corridor tracker already finds the left and right borders on every
+        # BEV row; this exposes them so the controller can tell an object BESIDE
+        # the road (a building) from one ON it (an obstacle).  Only rows where
+        # BOTH borders are a real black line are used - the near rows are bounded
+        # by the camera FOV, not by the road, and their width is meaningless.
+        self.pub_edges = self.create_publisher(String, '/lane_edges', QOS_PROFILE_DEFAULT)
+        # Distance (m) to the nearest shadow band spanning the road, or -1 if none.
+        self.pub_shadow = self.create_publisher(Float32, '/shadow_distance', QOS_PROFILE_DEFAULT)
         self.pub_bev_img  = self.create_publisher(CompressedImage, '/debug_images/vector_image/compressed', QOS_PROFILE_DEFAULT)
         self.pub_mask_img = self.create_publisher(CompressedImage, '/debug_images/thresh_image/compressed', QOS_PROFILE_DEFAULT)
 
@@ -231,7 +249,40 @@ class EdgeVectorsPublisher(Node):
         result = {'fit': None, 'samples': None, 'confidence': 0.0,
                   'intersection': False, 'obstacle_D': obstacle_D,
                   'curvature': 0.0, 'heading': 0.0, 'bev': bev, 'dark': dark,
-                  'rows': rows, 'centers': centers}
+                  'rows': rows, 'centers': centers, 'edges': None}
+
+        # Roof-shadow band: the nearest forward distance at which shade covers
+        # most of the corridor.  Computed on its own threshold and used ONLY for
+        # this report — `dark`, `wall`, the corridor track, the confidence and
+        # the published trajectory are all left exactly as they were.
+        result['shadow_D'] = -1.0
+        if rows:
+            s_thr = int(self.get_parameter('shadow_thresh').value)
+            need = float(self.get_parameter('shadow_span_frac').value)
+            shade = (gray < s_thr) & self.fov_mask
+            for by, cn, wd in zip(rows, centers, widths):   # rows run near -> far
+                xl = max(int(cn - wd // 2), 0)
+                xr = min(int(cn + wd // 2), BEV_W - 1)
+                if xr - xl < 4:
+                    continue
+                if float(shade[by, xl:xr + 1].mean()) >= need:
+                    result['shadow_D'] = float(D_FAR - by / self.px_per_m_y)
+                    break
+
+        # Road edges, from the rows where both borders are genuine black lines.
+        # left is +ve to the left of the rover, right is +ve to its right.
+        if rows:
+            solid = [(cn, wd) for cn, wd, lr, rr in zip(centers, widths, lreal, rreal)
+                     if lr and rr]
+            if len(solid) >= 4:
+                cn = np.array([s[0] for s in solid], dtype=float)
+                wd = np.array([s[1] for s in solid], dtype=float)
+                xl = cn - wd / 2.0
+                xr = cn + wd / 2.0
+                result['edges'] = (float(np.median(self._L_of_bx(xl))),
+                                   float(-np.median(self._L_of_bx(xr))),
+                                   float(np.median(wd) / self.px_per_m_x),
+                                   len(solid))
 
         min_rows = int(self.get_parameter('min_track_rows').value)
         if len(rows) < min_rows:
@@ -332,6 +383,10 @@ class EdgeVectorsPublisher(Node):
 
         self.pub_conf.publish(Float32(data=float(res['confidence'])))
         self.pub_inter.publish(Bool(data=bool(res['intersection'])))
+        if res.get('edges') is not None:
+            l, r, w, n = res['edges']
+            self.pub_edges.publish(String(data=f'{l:.3f}|{r:.3f}|{w:.3f}|{n}'))
+        self.pub_shadow.publish(Float32(data=float(res.get('shadow_D', -1.0))))
         self.pub_obstacle.publish(Float32(data=float(res['obstacle_D'] if res['obstacle_D'] else -1.0)))
         self.pub_curv.publish(Float32(data=float(res['curvature'])))
         self.pub_head.publish(Float32(data=float(res['heading'])))

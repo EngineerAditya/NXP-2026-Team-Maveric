@@ -443,6 +443,37 @@ class LineFollower(Node):
         # corner.  Set False to restore the raw measurement.
         self.declare_parameter('cte_curvature_compensation', True)
 
+        # ---- Zone-stop Parameters ----
+        # Stopping beside a building must survive a map that changes, so nothing
+        # here uses a coordinate, and nothing uses the QR's apparent SIZE (a
+        # smaller printed QR would silently scale any size-derived distance).
+        # The QR supplies identity only.  Distance comes from the LIDAR, judged
+        # against the road edge that edge_vectors measures live.
+        self.declare_parameter('zone_stop_enable',    True)
+        self.declare_parameter('zone_creep_speed',    0.55)  # m/s once a building is identified
+        self.declare_parameter('zone_width_tol',      0.05)  # m tolerance on "lidar range == road width"
+        self.declare_parameter('zone_side_halfwidth', 15.0)  # deg either side of abeam to search
+        self.declare_parameter('zone_min_rays',       5)     # rays that must agree — rejects thin-post spikes
+        self.declare_parameter('zone_backstop_sec',   5.0)   # s after the QR vanishes before the camera-only backstop stops us
+        self.declare_parameter('zone_hold_sec',       3.0)   # s to sit still in the zone
+        self.declare_parameter('zone_cooldown_sec',   25.0)  # s before the same building can re-trigger
+        self.declare_parameter('zone_max_approach_sec', 12.0)  # give up if arrival never confirms
+        # --- Hospital roof-shadow stop ---
+        # A hospital's overhanging roof throws a shadow band across the road.
+        # edge_vectors reports how far ahead it is on /shadow_distance.
+        self.declare_parameter('zone_shadow_enable',  True)
+        self.declare_parameter('zone_shadow_stop_m',  1.50)  # SAFE GUESS - stop while the band is still this far ahead.
+                                                             # Larger = stops earlier/further out. Lower it to get closer.
+        # ------------------------------------------------------------------
+        # INTENDED FINAL BEHAVIOUR (not active yet - flip this to True):
+        #   hospital target -> roof-shadow trigger ONLY (lidar ignored)
+        #   patient  target -> lidar-vs-road-width trigger ONLY (shadow ignored)
+        # For THIS test run it stays False so BOTH triggers can fire and be
+        # compared side by side in the log; whichever fires first wins and the
+        # reason string says which one it was.
+        # ------------------------------------------------------------------
+        self.declare_parameter('zone_split_by_type', False)
+
         # ---- APF Parameters ----
         self.declare_parameter('apf_k_rep',           0.50)   # Repulsive gain
         self.declare_parameter('apf_d_max',           1.20)   # Influence radius (m) — wider = react earlier
@@ -478,6 +509,15 @@ class LineFollower(Node):
         self.subscription_intersection = self.create_subscription(
             Bool, '/intersection_detected',
             self.intersection_callback, QOS_PROFILE_DEFAULT)
+        self.subscription_qr_geom = self.create_subscription(
+            String, '/qr_geometry',
+            self.qr_geometry_callback, QOS_PROFILE_DEFAULT)
+        self.subscription_lane_edges = self.create_subscription(
+            String, '/lane_edges',
+            self.lane_edges_callback, QOS_PROFILE_DEFAULT)
+        self.subscription_shadow = self.create_subscription(
+            Float32, '/shadow_distance',
+            self.shadow_callback, QOS_PROFILE_DEFAULT)
 
         # ---- Publishers ----
         self.publisher_joy    = self.create_publisher(
@@ -486,6 +526,8 @@ class LineFollower(Node):
             ServerCommunication, '/ServerCommunication', QOS_PROFILE_DEFAULT)
         self.publisher_turn_intent = self.create_publisher(
             String, '/turn_intent', QOS_PROFILE_DEFAULT)
+        self.publisher_zone = self.create_publisher(
+            String, '/zone_status', QOS_PROFILE_DEFAULT)
 
         # Debug publishers
         self.pub_lookahead  = self.create_publisher(
@@ -552,6 +594,20 @@ class LineFollower(Node):
         self.apf_rep_fy         = 0.0
         self.apf_rep_magnitude  = 0.0
         self.apf_raw_correction = 0.0
+
+        # ---- Zone-stop state ----
+        self.zone_state    = 'IDLE'    # IDLE -> APPROACH -> HOLD -> IDLE
+        self.zone_target   = None      # building name currently being approached
+        self.zone_side     = None      # 'L' or 'R' — which side the QR was seen on
+        self.zone_t0       = None      # when the approach started
+        self.zone_hold_t0  = None
+        self.zone_visited  = {}        # building -> time of last stop (cooldown)
+        self.qr_last_time  = None      # last /qr_geometry for the current target
+        self.qr_was_clipping = False   # symbol reached the top of frame before it vanished
+        self.lane_left_m   = None      # road geometry from edge_vectors
+        self.lane_right_m  = None
+        self.lane_width_m  = None      # measured road width - the lidar stop reference
+        self.shadow_distance = None    # m to a shadow band across the road, None if none
 
         # ---- Stuck-recovery state ----
         # Triggered when the rover stops unintentionally (speed <= 0) for more
@@ -639,6 +695,212 @@ class LineFollower(Node):
 
         return False
 
+    # ------------------------------------------------------------------
+    # Zone stop
+    # ------------------------------------------------------------------
+
+    BUILDING_PREFIXES = ('PATIENT_', 'HOSPITAL_')
+
+    def qr_geometry_callback(self, message):
+        """Arm an approach when a building QR is seen.  Identity only — no range."""
+        if not self.get_parameter('zone_stop_enable').value:
+            return
+        parts = message.data.split('|')
+        if len(parts) < 4:
+            return
+        payload, bearing_s, _top_s, clip_s = parts[0], parts[1], parts[2], parts[3]
+
+        # A decoy must never trigger a stop, and 'HOSPITAL_1' is a substring of
+        # 'FAKE_HOSPITAL_1', so reject on the whole payload before matching.
+        up = payload.upper()
+        if 'FAKE' in up:
+            return
+        name = None
+        for pref in self.BUILDING_PREFIXES:
+            i = up.find(pref)
+            if i >= 0:
+                name = up[i:].rstrip('}').strip()
+                break
+        if name is None:
+            return
+
+        now = self.get_clock().now()
+        try:
+            bearing = float(bearing_s)
+            clipping = bool(int(clip_s))
+        except ValueError:
+            return
+
+        if self.zone_state == 'IDLE':
+            last = self.zone_visited.get(name)
+            if last is not None and (now - last).nanoseconds / 1e9 < \
+                    float(self.get_parameter('zone_cooldown_sec').value):
+                return                              # already stopped here recently
+            self.zone_state = 'APPROACH'
+            self.zone_target = name
+            self.zone_side = 'R' if bearing >= 0.0 else 'L'
+            self.zone_t0 = now
+            self.qr_was_clipping = False
+            self.get_logger().info(
+                f'[ZONE] {name} sighted on the {self.zone_side} — slowing to creep')
+
+        if self.zone_state == 'APPROACH' and name == self.zone_target:
+            self.qr_last_time = now
+            if clipping:
+                self.qr_was_clipping = True
+
+    def shadow_callback(self, message):
+        """Distance (m) to a shadow band across the road; -1 means none seen."""
+        d = float(message.data)
+        self.shadow_distance = d if d >= 0.0 else None
+
+    def lane_edges_callback(self, message):
+        """Road geometry (m) measured by edge_vectors: 'left|right|width|n'."""
+        p = message.data.split('|')
+        if len(p) < 3:
+            return
+        try:
+            self.lane_left_m = float(p[0])
+            self.lane_right_m = float(p[1])
+            self.lane_width_m = float(p[2])
+        except ValueError:
+            pass
+
+    def _side_obstacle_distance(self, side):
+        """Nearest solid return abeam on `side`, or None.
+
+        Requires several neighbouring rays to agree: a single ray dipping from
+        1.1 m to 0.3 m is a sign post clipping the beam, not a building face.
+        """
+        scan = self.latest_scan
+        if scan is None or not scan.ranges:
+            return None
+        half = math.radians(float(self.get_parameter('zone_side_halfwidth').value))
+        centre = PI / 2.0 if side == 'L' else -PI / 2.0
+        hits = []
+        for i, r in enumerate(scan.ranges):
+            if not math.isfinite(r) or r <= scan.range_min or r >= scan.range_max:
+                continue
+            a = scan.angle_min + i * scan.angle_increment
+            a = math.atan2(math.sin(a - centre), math.cos(a - centre))
+            if abs(a) <= half:
+                hits.append(r)
+        if len(hits) < int(self.get_parameter('zone_min_rays').value):
+            return None
+        hits.sort()
+        n = int(self.get_parameter('zone_min_rays').value)
+        return hits[n - 1]          # n-th nearest: robust to isolated spikes
+
+    def _side_ray_count(self, side):
+        """How many rays actually return anything abeam — diagnostic only."""
+        scan = self.latest_scan
+        if scan is None or not scan.ranges:
+            return -1
+        half = math.radians(float(self.get_parameter('zone_side_halfwidth').value))
+        centre = PI / 2.0 if side == 'L' else -PI / 2.0
+        n = 0
+        for i, r in enumerate(scan.ranges):
+            if not math.isfinite(r) or r <= scan.range_min or r >= scan.range_max:
+                continue
+            a = scan.angle_min + i * scan.angle_increment
+            if abs(math.atan2(math.sin(a - centre), math.cos(a - centre))) <= half:
+                n += 1
+        return n
+
+    def _update_zone_stop(self, now):
+        """Drive the zone state machine.  Returns True while it owns the throttle."""
+        if not self.get_parameter('zone_stop_enable').value:
+            return False
+
+        if self.zone_state == 'HOLD':
+            if (now - self.zone_hold_t0).nanoseconds / 1e9 >= \
+                    float(self.get_parameter('zone_hold_sec').value):
+                self.get_logger().info(f'[ZONE] leaving {self.zone_target}')
+                self.zone_visited[self.zone_target] = now
+                self.zone_state = 'IDLE'
+                self.zone_target = None
+                self.zone_side = None
+                self.qr_was_clipping = False
+                return False
+            return True
+
+        if self.zone_state != 'APPROACH':
+            return False
+
+        # Give up if arrival never confirms, so a glimpsed QR cannot strand us.
+        if (now - self.zone_t0).nanoseconds / 1e9 > \
+                float(self.get_parameter('zone_max_approach_sec').value):
+            self.get_logger().warn(f'[ZONE] {self.zone_target} approach timed out')
+            self.zone_visited[self.zone_target] = now
+            self.zone_state = 'IDLE'
+            self.zone_target = None
+            return False
+
+        # Arrival test 1 — PRIMARY.  The QR only says which building and which
+        # side; the LIDAR measures the distance.  We stop when the perpendicular
+        # range on that side has closed to the width of the road, as measured
+        # live by edge_vectors.  Both quantities are measured every frame, so
+        # nothing here depends on the map, on a coordinate, or on how big the QR
+        # is printed.
+        lateral = self._side_obstacle_distance(self.zone_side)
+        width = self.lane_width_m
+        reason = None
+
+        is_hospital = bool(self.zone_target and self.zone_target.startswith('HOSPITAL'))
+        split = bool(self.get_parameter('zone_split_by_type').value)
+        # See zone_split_by_type above: once True, a hospital uses the roof
+        # shadow only and a patient uses the lidar only.  While False both are
+        # armed and the reason string records which one actually fired.
+        use_lidar  = (not split) or (not is_hospital)
+        use_shadow = (not split) or is_hospital
+
+        self._zone_dbg = getattr(self, '_zone_dbg', 0) + 1
+        if self._zone_dbg % 10 == 0:      # ~5 Hz, so the approach can be traced
+            self.get_logger().info(
+                f'[ZONE:{self.zone_target}/{self.zone_side}] '
+                f'lidar_abeam={"none" if lateral is None else f"{lateral:.2f}"} '
+                f'road_width={"none" if width is None else f"{width:.2f}"} '
+                f'rays={self._side_ray_count(self.zone_side)} '
+                f'shadow={"none" if self.shadow_distance is None else f"{self.shadow_distance:.2f}"}')
+
+        if use_lidar and lateral is not None and width is not None:
+            if lateral <= width + float(self.get_parameter('zone_width_tol').value):
+                reason = (f'LIDAR: {lateral:.2f} m abeam reached road width '
+                          f'{width:.2f} m')
+
+        # Hospital roof shadow — the brute-force trigger.  The roof overhang
+        # throws a band of shade across the road right at the building, so a
+        # band appearing within zone_shadow_stop_m is a hard stop.
+        if (reason is None and use_shadow
+                and bool(self.get_parameter('zone_shadow_enable').value)
+                and is_hospital
+                and self.shadow_distance is not None
+                and self.shadow_distance <= float(
+                    self.get_parameter('zone_shadow_stop_m').value)):
+            reason = f'SHADOW: hospital roof shade {self.shadow_distance:.2f} m ahead'
+
+        # Arrival test 2 — BACKSTOP ONLY, and deliberately late.
+        # When the QR is still readable the building is still AHEAD of us, so the
+        # abeam sector is empty ground and test 1 cannot fire yet.  Measured: the
+        # abeam minimum arrives 1.4-4.1 s AFTER the last decode.  So losing the
+        # QR must NOT stop us - it means "keep creeping, the building is about to
+        # come alongside".  Only if the lidar has still said nothing after
+        # zone_backstop_sec do we stop on the camera cue alone, which covers
+        # buildings that give no lateral return at all (PATIENT_3 gave none).
+        if reason is None and self.qr_was_clipping and self.qr_last_time is not None:
+            gone = (now - self.qr_last_time).nanoseconds / 1e9
+            if gone > float(self.get_parameter('zone_backstop_sec').value):
+                reason = (f'BACKSTOP: no trigger fired; QR vanished '
+                          f'{gone:.1f} s ago')
+
+        if reason:
+            self.zone_state = 'HOLD'
+            self.zone_hold_t0 = now
+            self.get_logger().info(f'[ZONE] STOP at {self.zone_target} — {reason}')
+            self.publisher_zone.publish(String(
+                data=f'{self.zone_target}|stopped|{reason}'))
+        return True
+
     def publish_drive_commands(self):
         now = self.get_clock().now()
         timeout_sec = self.get_parameter('timeout_ms').value / 1000.0
@@ -648,8 +910,21 @@ class LineFollower(Node):
             self.target_speed = 0.0
             self.target_turn  = 0.0
 
+        # Zone stop owns the throttle while approaching or holding at a building.
+        zone_active = self._update_zone_stop(now)
+        if zone_active:
+            if self.zone_state == 'HOLD':
+                self.target_speed = 0.0
+                self.target_turn  = 0.0
+            else:
+                self.target_speed = min(
+                    self.target_speed,
+                    float(self.get_parameter('zone_creep_speed').value))
+
         # Run stuck-recovery — if active it overrides target_speed/target_turn.
-        self._run_stuck_recovery(now)
+        # Never while the zone stop is holding on purpose, or it would drive off.
+        if not zone_active:
+            self._run_stuck_recovery(now)
 
         msg = Joy()
         msg.buttons = [1, 0, 0, 0, 0, 0, 0, 1]

@@ -16,6 +16,8 @@ import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import String
+import math
+
 import cv2
 import numpy as np
 
@@ -27,10 +29,32 @@ except ImportError:
     pyzbar = None
 
 
+# Camera intrinsics (from /camera/camera_info; the model is a perfect pinhole).
+FX = 277.19135284
+CX = 160.0
+
+# DELIBERATELY NO DISTANCE IS DERIVED FROM THE QR.
+# Range from the symbol's pixel width would assume a fixed printed size; a smaller
+# QR on a redesigned board would silently scale every distance.  Only two things
+# are taken from the symbol, both independent of how big it is printed:
+#   bearing_deg - from the symbol's POSITION in frame (an angle, not a size)
+#   top_px      - the top edge row.  The boards are wall-mounted above the camera,
+#                 so closing in slides the symbol UP and finally clips it out of
+#                 frame.  Measured over 14 live approaches: every closest read has
+#                 the QR touching row 0.  "Was clipping, now gone" therefore means
+#                 "too close to read", whatever the symbol's size.
+# Distance is measured by the LIDAR, against the road edge from edge_vectors.
+QR_TOP_CLIP_PX = 3          # top row at or below this counts as clipping the frame
+
+
 class QRDetector(Node):
     """
     ROS 2 Node that processes raw camera images to scan for QR codes.
-    It publishes the detected QR code payload on the `/qr_detection` topic.
+
+    Publishes:
+      /qr_detection  std_msgs/String  - the raw payload (unchanged contract)
+      /qr_geometry   std_msgs/String  - "payload|bearing_deg|top_px|clipping"
+                                        No distance: see the note above.
     """
     def __init__(self):
         super().__init__('qr_detector')
@@ -46,6 +70,12 @@ class QRDetector(Node):
         self.publisher_qr = self.create_publisher(
             String,
             '/qr_detection',
+            10)
+
+        # Geometry of the decoded symbol, for proximity judgement by the controller.
+        self.publisher_geom = self.create_publisher(
+            String,
+            '/qr_geometry',
             10)
 
         # Pre-initialize CLAHE for contrast enhancement in low/varying lighting
@@ -71,14 +101,26 @@ class QRDetector(Node):
         if image is None:
             return
 
-        qr_data = self.detect_qr_code(image)
+        qr_data, rect = self.detect_qr_code(image)
 
         if qr_data is not None:
             # Publish the decoded QR payload
             msg = String()
             msg.data = qr_data
             self.publisher_qr.publish(msg)
-            self.get_logger().info(f"Published QR Data: {qr_data}")
+
+            if rect is not None:
+                left, top, width, _height = rect
+                bearing = math.degrees(math.atan2(left + width / 2.0 - CX, FX))
+                clipping = 1 if top <= QR_TOP_CLIP_PX else 0
+                # payload | bearing(deg, +ve = right of centre) | top row | clipping
+                self.publisher_geom.publish(String(
+                    data=f"{qr_data}|{bearing:.1f}|{top:.0f}|{clipping}"))
+                self.get_logger().info(
+                    f"QR {qr_data} bearing={bearing:+.1f}d top={top:.0f}px "
+                    f"{'CLIPPING' if clipping else ''}")
+            else:
+                self.get_logger().info(f"Published QR Data: {qr_data}")
 
     def detect_qr_code(self, image):
         """
@@ -90,12 +132,12 @@ class QRDetector(Node):
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
         # Build variations to improve robustness against motion blur, low contrast, and scale
-        variations = [gray]
+        variations = [(gray, 1.0)]
 
         # 1. CLAHE (Contrast Limited Adaptive Histogram Equalization) - crucial for uneven lighting and low contrast
         try:
             clahe_img = self.clahe.apply(gray)
-            variations.append(clahe_img)
+            variations.append((clahe_img, 1.0))
         except Exception:
             pass
 
@@ -103,7 +145,7 @@ class QRDetector(Node):
         try:
             blurred = cv2.GaussianBlur(gray, (0, 0), 3)
             unsharp = cv2.addWeighted(gray, 2.5, blurred, -1.5, 0)
-            variations.append(unsharp)
+            variations.append((unsharp, 1.0))
         except Exception:
             pass
 
@@ -111,21 +153,21 @@ class QRDetector(Node):
         try:
             kernel_strong = np.array([[-1, -1, -1], [-1, 9, -1], [-1, -1, -1]])
             sharpened = cv2.filter2D(gray, -1, kernel_strong)
-            variations.append(sharpened)
+            variations.append((sharpened, 1.0))
         except Exception:
             pass
 
         # 4. Otsu's automatic binary thresholding for motion-blurred edge separation
         try:
             _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-            variations.append(otsu)
+            variations.append((otsu, 1.0))
         except Exception:
             pass
 
         # 5. Adaptive threshold with larger block size (31, 5) to preserve QR finder patterns without hollowing
         try:
             thresh = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 5)
-            variations.append(thresh)
+            variations.append((thresh, 1.0))
         except Exception:
             pass
 
@@ -133,7 +175,7 @@ class QRDetector(Node):
         try:
             height, width = gray.shape
             scaled_up = cv2.resize(gray, (int(width * 1.5), int(height * 1.5)), interpolation=cv2.INTER_CUBIC)
-            variations.append(scaled_up)
+            variations.append((scaled_up, 1.5))
         except Exception:
             pass
 
@@ -141,35 +183,44 @@ class QRDetector(Node):
         try:
             height, width = gray.shape
             scaled_down = cv2.resize(gray, (int(width * 0.8), int(height * 0.8)), interpolation=cv2.INTER_AREA)
-            variations.append(scaled_down)
+            variations.append((scaled_down, 0.8))
         except Exception:
             pass
 
         # --- Method 1: Pyzbar (Primary) ---
+        # Variations 6 and 7 are resized, so any box they report is in THEIR pixel
+        # scale.  Divide by that scale to bring the box back to camera pixels,
+        # otherwise the frame-clipping test would be judged against a stretched
+        # image and fire at the wrong distance.
         if pyzbar is not None:
-            for var_img in variations:
+            for var_img, scale in variations:
                 try:
                     # Restrict search strictly to QR codes for performance
                     decoded_objects = pyzbar.decode(var_img, symbols=[ZBarSymbol.QRCODE])
                     for obj in decoded_objects:
                         payload = obj.data.decode('utf-8').strip()
                         if payload:
-                            return payload
+                            r = obj.rect
+                            return payload, (r.left / scale, r.top / scale,
+                                             r.width / scale, r.height / scale)
                 except Exception as e:
                     self.get_logger().debug(f"Pyzbar detection failed on variation: {e}")
 
         # --- Method 2: OpenCV Built-in / ArUco QR Detector (Fallback) ---
-        for var_img in variations:
+        for var_img, scale in variations:
             try:
                 data, bbox, straight_qrcode = self.cv2_detector.detectAndDecode(var_img)
                 if bbox is not None and data:
                     payload = data.strip()
                     if payload:
-                        return payload
+                        pts = np.array(bbox).reshape(-1, 2) / scale
+                        x0, y0 = pts[:, 0].min(), pts[:, 1].min()
+                        x1, y1 = pts[:, 0].max(), pts[:, 1].max()
+                        return payload, (x0, y0, x1 - x0, y1 - y0)
             except Exception as e:
                 self.get_logger().debug(f"OpenCV QR Detection failed on variation: {e}")
 
-        return None
+        return None, None
 
 
 def main(args=None):
