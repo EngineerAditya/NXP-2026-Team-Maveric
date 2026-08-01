@@ -89,7 +89,17 @@ class EdgeVectorsPublisher(Node):
         self.declare_parameter('intersection_width_factor', 1.9)  # width-ratio junction threshold (reserved for tuning)
         self.declare_parameter('intersection_confirm', 4)  # consecutive open-road frames before the intersection flag latches
         self.declare_parameter('default_turn_intent', 'straight')  # branch preference at junctions until /turn_intent overrides it
+        # Curvature of the branch arc, in 1/m: the centreline is pushed sideways
+        # by k * (distance ahead)^2 while a turn is being executed.  NOT metres -
+        # the old `turn_bias_m` was a flat offset in metres and could not turn
+        # the rover at all, so the name changed with the meaning.
+        #   k = 0.2 -> ~0.16 m out at 1.5 m, heading ramps to ~15 deg (very soft)
+        #   k = 0.8 -> ~0.65 m out at 1.5 m, heading ramps to ~46 deg
+        #   k = 1.0 -> ~0.81 m out at 1.5 m, heading ramps to ~52 deg
+        # ros2 param set /edge_vectors_publisher turn_curve_k 1.0
+        self.declare_parameter('turn_curve_k', 0.80)
         self.turn_intent = self.get_parameter('default_turn_intent').value
+        self.turn_active = False   # set by /turn_active when a turn is being executed
 
         # BEV pixels per metre, derived from the window definition above.
         self.px_per_m_x = BEV_W / (2.0 * L_MAX)
@@ -113,6 +123,8 @@ class EdgeVectorsPublisher(Node):
                                  self.camera_info_callback, QOS_PROFILE_DEFAULT)
         self.create_subscription(String, '/turn_intent',
                                  self.turn_intent_callback, QOS_PROFILE_DEFAULT)
+        self.create_subscription(Bool, '/turn_active',
+                                 self.turn_active_callback, QOS_PROFILE_DEFAULT)
 
         # Publishers consumed by the controller.
         self.pub_traj  = self.create_publisher(BezierTrajectory, '/bezier_trajectory', QOS_PROFILE_DEFAULT)
@@ -172,6 +184,10 @@ class EdgeVectorsPublisher(Node):
     def turn_intent_callback(self, msg):
         """Latch the requested branch direction ('left' / 'right' / 'straight')."""
         self.turn_intent = msg.data.lower().strip()
+
+    def turn_active_callback(self, msg):
+        """True while the controller says we are executing a turn at a junction."""
+        self.turn_active = bool(msg.data)
 
     # ------------------------------------------------------------------
     # Geometry helpers
@@ -338,24 +354,53 @@ class EdgeVectorsPublisher(Node):
         if int(nsel.sum()) >= 4:
             near_slope = float(np.polyfit(r[nsel], c[nsel], 1)[0])
 
+        # Sample the centreline, bending it toward the commanded branch when a
+        # turn is being executed.
+        #
+        # The offset MUST grow with distance.  A constant sideways offset is a
+        # pure translation: it leaves the path's heading untouched, so the
+        # controller simply corrects the cross-track error and drives on
+        # straight, however large the offset.  A quadratic ramp pins the near
+        # point on the lane centre and swings the far point out, which is a real
+        # arc.  Yaw is then taken from the SHIFTED points by finite difference -
+        # deriving it from the unbiased fit (as before) told the controller
+        # "heading: straight" and was why a commanded turn never happened.
+        turning = bool(result['intersection'] or self.turn_active)
+        k = float(self.get_parameter('turn_curve_k').value)
+
         xf, yf, yawf = [], [], []
-        for i, D in enumerate(SAMPLE_D):
+        for D in SAMPLE_D:
             Dc = min(D, max(D_NEAR + 0.05, max_D - 0.05))
             by = (D_FAR - Dc) * self.px_per_m_y
             x_bev = a * by * by + b * by + cc
             L = self._L_of_bx(x_bev)
-            # Optional lateral bias toward the commanded branch at a junction.
-            if result['intersection']:
+            if turning:
+                shift = k * (max(0.0, Dc - SAMPLE_D[0]) ** 2)
                 if self.turn_intent == 'left':
-                    L += 0.20
+                    L += shift
                 elif self.turn_intent == 'right':
-                    L -= 0.20
-            dxdby = 2.0 * a * by + b
-            if i == 0 and near_slope is not None:      # use the local slope for the near heading
-                dxdby = near_slope
-            dL_dD = (self.px_per_m_y / self.px_per_m_x) * dxdby
-            yaw = math.atan(dL_dD)
-            xf.append(Dc); yf.append(L); yawf.append(yaw)
+                    L -= shift
+            xf.append(Dc)
+            yf.append(L)
+
+        # Headings from the shifted points, so the turn is actually commanded.
+        n = len(xf)
+        for i in range(n):
+            if i == 0:
+                dL, dD = yf[1] - yf[0], xf[1] - xf[0]
+            elif i == n - 1:
+                dL, dD = yf[i] - yf[i - 1], xf[i] - xf[i - 1]
+            else:
+                dL, dD = yf[i + 1] - yf[i - 1], xf[i + 1] - xf[i - 1]
+            yaw = math.atan2(dL, dD) if abs(dD) > 1e-6 else 0.0
+            # While driving straight the near heading is better estimated from a
+            # local fit: the global parabola's near slope is skewed by curves
+            # further ahead.  While turning the ramp defines the heading, so the
+            # local estimate would fight it.
+            if i == 0 and near_slope is not None and not turning:
+                yaw = math.atan((self.px_per_m_y / self.px_per_m_x) * near_slope)
+            yawf.append(yaw)
+
         result['samples'] = (xf, yf, yawf)
         result['heading'] = yawf[0]
 

@@ -47,7 +47,7 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import CompressedImage
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 
 QOS = 10
 LETTERS = 'ABCXYZ'
@@ -88,6 +88,10 @@ class ObjectRecognizer(Node):
         self.create_subscription(CompressedImage, '/camera/image_raw/compressed',
                                  self.camera_image_callback, QOS)
         self.publisher_sign = self.create_publisher(String, '/sign_board_detection', QOS)
+        # Per-frame "is a board in view".  The map above is published once per
+        # approach, so it cannot tell the controller WHEN the board leaves the
+        # frame - and that moment is what marks arrival at the junction.
+        self.publisher_visible = self.create_publisher(Bool, '/sign_board_visible', QOS)
 
         self.quad_reads: List[str] = []
         self.bbox_reads: List[str] = []
@@ -109,7 +113,9 @@ class ObjectRecognizer(Node):
 
         roi = image[:image.shape[0] // 2]      # the board is above the horizon
         quad, box = self._find_board(roi)
-        if quad is None and box is None:
+        seen = (quad is not None) or (box is not None)
+        self.publisher_visible.publish(Bool(data=seen))
+        if not seen:
             return
         self.last_seen = now
 

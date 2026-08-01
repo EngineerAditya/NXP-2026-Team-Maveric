@@ -16,7 +16,9 @@
 import rclpy
 from rclpy.node import Node
 import math
+import re
 import numpy as np
+from enum import Enum
 
 from sensor_msgs.msg import Joy, LaserScan
 from std_msgs.msg import String, Float32, Bool
@@ -403,6 +405,284 @@ class APFController:
         return rep_fx, rep_fy, rep_magnitude
 
 
+class MissionPhase(Enum):
+    PATIENT  = 1       # hunting a patient building
+    HOSPITAL = 2       # carrying a patient to the assigned hospital
+    PARK     = 3       # all three delivered, heading for the parking bonus
+    DONE     = 4
+
+
+class MissionState(Enum):
+    SEEKING            = 1   # driving, looking for the current target
+    WAITING_ACK        = 2   # arrival sent, waiting for the server's ack=1
+    WAITING_ASSIGNMENT = 3   # acked; MUST hold inside the zone until the next target
+    INVALID_CREEP      = 4   # server said INVALID: nudge forward, then retry once
+    COMPLETE           = 5
+
+
+# The QR payload looks like "{LOC: PATIENT_1}".  The server speaks single
+# letters, and the sign boards are labelled with the same letters, so the
+# letter is the common currency between QR, signs and server.
+LOC_RE = re.compile(r'([A-Z]+_HOSPITAL_\d+|FAKE_HOSPITAL_\d+|HOSPITAL_\d+|PATIENT_\d+)')
+LETTER_TO_BUILDING = {'A': 'PATIENT_1', 'B': 'PATIENT_2', 'C': 'PATIENT_3',
+                      'X': 'HOSPITAL_1', 'Y': 'HOSPITAL_2', 'Z': 'HOSPITAL_3'}
+BUILDING_TO_LETTER = {v: k for k, v in LETTER_TO_BUILDING.items()}
+PATIENT_LETTERS  = ('A', 'B', 'C')
+HOSPITAL_LETTERS = ('X', 'Y', 'Z')
+ARROW_TO_INTENT = {'L': 'left', 'R': 'right', 'U': 'straight'}
+
+
+class MissionManager:
+    """
+    Mission sequencing and the server handshake.
+
+    Route: spawn -> patient A (always) -> its assigned hospital -> next patient
+    the server names -> ... -> after the third delivery, park.
+
+    The zone stop supplies "we are stopped at building N".  This class decides
+    whether that building is the one we actually want, and only then transmits.
+    It owns nothing about HOW the rover stops - the lidar and shadow triggers are
+    untouched; it only selects which of them is armed via zone_split_by_type.
+    """
+
+    def __init__(self, node):
+        self.node = node
+        self.phase = MissionPhase.PATIENT
+        self.state = MissionState.SEEKING
+        # Hard rule: every run begins by hunting patient A, no matter what.
+        self.target_letter = 'A'
+        self.delivered = 0
+        self.hold_position = False       # keeps the zone stop parked while we talk
+
+        self.uid = 0                     # OUR counter; the server runs its own
+        self.attempt = 0                 # which payload format we are trying
+        self.sent_text = ''
+        self.t_sent = None
+        self.t_wait = None
+        self.retries = 0
+        self.invalid_retry_used = False
+        self.t_creep = None
+
+        self.last_qr_raw = None          # most recent decoded payload, verbatim
+        self.last_sign_map = {}
+
+    # ------------------------------------------------------------------
+    # Target bookkeeping
+    # ------------------------------------------------------------------
+
+    def target_building(self):
+        return LETTER_TO_BUILDING.get(self.target_letter)
+
+    def wants_building(self, name):
+        """True only for the building we are currently hunting."""
+        return name is not None and name == self.target_building()
+
+    def payload_for(self, attempt, building):
+        """Two accepted forms, tried in order.
+
+        The guide says to send "the exact text from the QR code", but its own
+        handshake diagram shows msg="A".  We cannot satisfy both in one packet,
+        so the raw QR goes first and the letter is the retry.
+        """
+        if attempt <= 0 and self.last_qr_raw:
+            return self.last_qr_raw                    # e.g. "{LOC: PATIENT_1}"
+        return BUILDING_TO_LETTER.get(building, building)   # e.g. "A"
+
+    # ------------------------------------------------------------------
+    # Inputs
+    # ------------------------------------------------------------------
+
+    def on_qr(self, payload):
+        """Remember the raw payload so the first transmission can quote it."""
+        self.last_qr_raw = payload
+
+    def on_sign_board(self, text):
+        """Publish the turn for the CURRENT target letter from a sign map."""
+        m = {}
+        for tok in text.split():
+            kv = tok.split('=')
+            if len(kv) == 2:
+                m[kv[0].upper()] = kv[1].upper()
+        if not m:
+            return
+        self.last_sign_map = m
+        code = m.get(self.target_letter)
+        intent = ARROW_TO_INTENT.get(code) if code else None
+        if intent:
+            self.node.publisher_turn_intent.publish(String(data=intent))
+            # Latch left/right for execution when the board leaves view.
+            # 'straight' stays unlatched on purpose - no bias, just keep driving.
+            self.node.turn_pending = intent if intent in ('left', 'right') else None
+            self.node.get_logger().info(
+                f'[MISSION] sign says {self.target_letter}={code} -> turn {intent}')
+
+    def verify_here(self, building):
+        """The internal check that must pass before we ever transmit.
+
+        Three independent conditions: the zone stop identified a building, that
+        building is the one we are hunting, and the raw QR we decoded agrees with
+        it and is not a decoy.
+        """
+        if building is None or not self.wants_building(building):
+            return False, f'stopped at {building}, want {self.target_building()}'
+        raw = (self.last_qr_raw or '').upper()
+        if 'FAKE' in raw:
+            return False, 'decoy building - refusing to transmit'
+        m = LOC_RE.search(raw)
+        if not m or m.group(1) != building:
+            return False, f'QR text {raw!r} does not confirm {building}'
+        return True, 'verified'
+
+    # ------------------------------------------------------------------
+    # Zone arrival -> transmit
+    # ------------------------------------------------------------------
+
+    def on_zone_reached(self, building, now):
+        """Called once the zone stop is holding at `building`."""
+        if self.state != MissionState.SEEKING:
+            return
+        ok, why = self.verify_here(building)
+        if not ok:
+            self.node.get_logger().warn(f'[MISSION] not transmitting: {why}')
+            return
+        self.node.get_logger().info(
+            f'[MISSION] verified at {building} ({self.target_letter}) - contacting server')
+        self.hold_position = True
+        self.attempt = 0
+        self.retries = 0
+        self.invalid_retry_used = False
+        self._send_arrival(building, now)
+
+    def _send_arrival(self, building, now):
+        self.uid = (self.uid % 255) + 1
+        self.sent_text = self.payload_for(self.attempt, building)
+        srv = ServerCommunication()
+        srv.src, srv.dest, srv.uid, srv.ack = 1, 2, self.uid, 0
+        srv.msg = self.sent_text
+        self.node.publisher_server.publish(srv)
+        self.state = MissionState.WAITING_ACK
+        self.t_sent = now
+        self.node.get_logger().info(
+            f'[SERVER->] uid={self.uid} msg={self.sent_text!r} (format {self.attempt})')
+
+    def _send_ack(self, uid):
+        srv = ServerCommunication()
+        srv.src, srv.dest, srv.uid, srv.ack = 1, 2, uid, 1
+        srv.msg = ''
+        self.node.publisher_server.publish(srv)
+        self.node.get_logger().info(f'[SERVER->] ack uid={uid}')
+
+    # ------------------------------------------------------------------
+    # Server messages
+    # ------------------------------------------------------------------
+
+    def on_server(self, message, now):
+        if message.src == 1 or message.dest != 1:
+            return                                   # our own echo, or not for us
+
+        # -- quick ACK of our arrival -----------------------------------
+        if message.ack == 1:
+            if self.state == MissionState.WAITING_ACK and message.uid == self.uid:
+                self.node.get_logger().info(f'[SERVER<-] ack uid={message.uid}')
+                self.state = MissionState.WAITING_ASSIGNMENT
+                self.t_wait = now
+                self.hold_position = True            # stay inside the zone
+            return
+
+        # -- a payload: either the next target, or a verdict -------------
+        text = (message.msg or '').strip().upper()
+        if not text:
+            return
+        # The server's uid is its OWN counter - echo exactly what arrived.
+        self._send_ack(message.uid)
+        self.node.get_logger().info(f'[SERVER<-] uid={message.uid} msg={text!r}')
+
+        if text == 'INVALID':
+            self._on_invalid(now)
+            return
+        if text == 'OK':
+            if self.phase == MissionPhase.PARK:
+                self.node.get_logger().info('[MISSION] parking confirmed - run complete')
+                self.state = MissionState.COMPLETE
+                self.phase = MissionPhase.DONE
+                self.hold_position = True
+            return
+        if text == 'PARK':
+            self.node.get_logger().info('[MISSION] all deliveries done - heading to parking')
+            self.phase = MissionPhase.PARK
+            self.state = MissionState.SEEKING
+            self.hold_position = False
+            return
+
+        if text in HOSPITAL_LETTERS:
+            self.target_letter = text
+            self.phase = MissionPhase.HOSPITAL
+            self.state = MissionState.SEEKING
+            self.hold_position = False
+            self.node.get_logger().info(
+                f'[MISSION] deliver to {text} ({LETTER_TO_BUILDING[text]})')
+        elif text in PATIENT_LETTERS:
+            self.delivered += 1
+            self.target_letter = text
+            self.phase = MissionPhase.PATIENT
+            self.state = MissionState.SEEKING
+            self.hold_position = False
+            self.node.get_logger().info(
+                f'[MISSION] delivery {self.delivered} done; next patient {text} '
+                f'({LETTER_TO_BUILDING[text]})')
+        else:
+            self.node.get_logger().warn(f'[MISSION] unknown server payload {text!r}')
+
+    def _on_invalid(self, now):
+        """Server rejected us - wrong text, or we were outside the zone."""
+        if self.invalid_retry_used:
+            self.node.get_logger().warn(
+                '[MISSION] INVALID again - abandoning this attempt, driving on')
+            self.state = MissionState.SEEKING
+            self.hold_position = False
+            return
+        self.invalid_retry_used = True
+        self.node.get_logger().warn(
+            '[MISSION] INVALID - creeping forward and retrying once')
+        self.state = MissionState.INVALID_CREEP
+        self.t_creep = now
+        self.hold_position = False        # let the rover inch ahead
+
+    # ------------------------------------------------------------------
+    # Timeouts
+    # ------------------------------------------------------------------
+
+    def tick(self, now):
+        p = lambda n: float(self.node.get_parameter(n).value)
+
+        if self.state == MissionState.INVALID_CREEP:
+            if (now - self.t_creep).nanoseconds / 1e9 >= p('mission_creep_sec'):
+                self.attempt = 1          # retry with the other payload format
+                self._send_arrival(self.target_building(), now)
+            return
+
+        if self.state == MissionState.WAITING_ACK:
+            if (now - self.t_sent).nanoseconds / 1e9 > p('mission_ack_timeout_sec'):
+                self.retries += 1
+                if self.retries > int(p('mission_max_retries')):
+                    self.node.get_logger().error(
+                        '[MISSION] server never acked - resuming the route')
+                    self.state = MissionState.SEEKING
+                    self.hold_position = False
+                    return
+                # No answer to the raw QR text -> try the letter form.
+                self.attempt = min(self.attempt + 1, 1)
+                self._send_arrival(self.target_building(), now)
+            return
+
+        if self.state == MissionState.WAITING_ASSIGNMENT:
+            if (now - self.t_wait).nanoseconds / 1e9 > p('mission_assignment_timeout_sec'):
+                self.node.get_logger().warn(
+                    '[MISSION] no assignment arrived - resuming to avoid stalling')
+                self.state = MissionState.SEEKING
+                self.hold_position = False
+
+
 class LineFollower(Node):
     """
     Core controller node for the B3RB buggy.
@@ -472,7 +752,27 @@ class LineFollower(Node):
         # compared side by side in the log; whichever fires first wins and the
         # reason string says which one it was.
         # ------------------------------------------------------------------
-        self.declare_parameter('zone_split_by_type', False)
+        # Mission wiring: patients stop on the lidar trigger, hospitals on the
+        # roof-shadow trigger.  This is the split the mission needs, so it is on.
+        self.declare_parameter('zone_split_by_type', True)
+        # If the shadow never fires on a hospital approach, fall back to the
+        # lidar trigger rather than driving past.
+        self.declare_parameter('zone_hospital_lidar_fallback_sec', 7.0)
+
+        # ---- Mission Parameters ----
+        self.declare_parameter('mission_enable', True)
+        self.declare_parameter('mission_ack_timeout_sec', 2.0)
+        self.declare_parameter('mission_assignment_timeout_sec', 20.0)
+        self.declare_parameter('mission_max_retries', 5)
+        self.declare_parameter('mission_creep_sec', 1.5)  # forward nudge after an INVALID
+
+        # ---- Junction turns ----
+        # A junction only exists where a sign board is: the board is what makes
+        # the branch a decision at all, so no board means no turn, on any track.
+        # The board says WHICH way; the moment it drops out of the camera's view
+        # says WHEN, because that is when we have drawn level with it.
+        self.declare_parameter('turn_enable', True)
+        self.declare_parameter('turn_hold_sec', 2.5)   # how long to hold the branch bias
 
         # ---- APF Parameters ----
         self.declare_parameter('apf_k_rep',           0.50)   # Repulsive gain
@@ -518,6 +818,9 @@ class LineFollower(Node):
         self.subscription_shadow = self.create_subscription(
             Float32, '/shadow_distance',
             self.shadow_callback, QOS_PROFILE_DEFAULT)
+        self.subscription_sign_visible = self.create_subscription(
+            Bool, '/sign_board_visible',
+            self.sign_visible_callback, QOS_PROFILE_DEFAULT)
 
         # ---- Publishers ----
         self.publisher_joy    = self.create_publisher(
@@ -528,6 +831,8 @@ class LineFollower(Node):
             String, '/turn_intent', QOS_PROFILE_DEFAULT)
         self.publisher_zone = self.create_publisher(
             String, '/zone_status', QOS_PROFILE_DEFAULT)
+        self.publisher_turn_active = self.create_publisher(
+            Bool, '/turn_active', QOS_PROFILE_DEFAULT)
 
         # Debug publishers
         self.pub_lookahead  = self.create_publisher(
@@ -608,6 +913,15 @@ class LineFollower(Node):
         self.lane_right_m  = None
         self.lane_width_m  = None      # measured road width - the lidar stop reference
         self.shadow_distance = None    # m to a shadow band across the road, None if none
+
+        # ---- Mission ----
+        self.mission = MissionManager(self)
+
+        # ---- Junction turn state ----
+        self.turn_pending  = None      # 'left'/'right' latched from the last board
+        self.board_visible = False     # per-frame flag from /sign_board_visible
+        self.turn_until    = None      # execute the branch bias until this time
+        self._turn_published = False
 
         # ---- Stuck-recovery state ----
         # Triggered when the rover stops unintentionally (speed <= 0) for more
@@ -736,6 +1050,11 @@ class LineFollower(Node):
             if last is not None and (now - last).nanoseconds / 1e9 < \
                     float(self.get_parameter('zone_cooldown_sec').value):
                 return                              # already stopped here recently
+            # Only arm for the building we are actually hunting.  Passing any
+            # other one costs nothing and time is scored, so we drive straight by.
+            if self.get_parameter('mission_enable').value and \
+                    not self.mission.wants_building(name):
+                return
             self.zone_state = 'APPROACH'
             self.zone_target = name
             self.zone_side = 'R' if bearing >= 0.0 else 'L'
@@ -748,6 +1067,35 @@ class LineFollower(Node):
             self.qr_last_time = now
             if clipping:
                 self.qr_was_clipping = True
+
+    def sign_visible_callback(self, message):
+        """The board dropping out of view is the moment we reach the junction.
+
+        Nothing clever: the detector reports per frame whether a board is in
+        shot, and the true->false edge is the trigger.  Only a latched left or
+        right acts on it; 'straight' deliberately does nothing and lets the lane
+        follower carry on, with stuck-recovery as the safety net.
+        """
+        vis = bool(message.data)
+        if self.board_visible and not vis and self.turn_pending \
+                and self.get_parameter('turn_enable').value:
+            hold = float(self.get_parameter('turn_hold_sec').value)
+            self.turn_until = self.get_clock().now() + rclpy.duration.Duration(seconds=hold)
+            self.get_logger().info(
+                f'[TURN] board left view -> executing {self.turn_pending} for {hold:.1f}s')
+        self.board_visible = vis
+
+    def _update_turn(self, now):
+        """Hold the branch bias for turn_hold_sec, then clear it."""
+        active = self.turn_until is not None and now < self.turn_until
+        if not active and self.turn_until is not None:
+            self.turn_until = None
+            self.turn_pending = None
+            self.publisher_turn_intent.publish(String(data='straight'))
+            self.get_logger().info('[TURN] complete — intent reset to straight')
+        if active != self._turn_published:
+            self.publisher_turn_active.publish(Bool(data=active))
+            self._turn_published = active
 
     def shadow_callback(self, message):
         """Distance (m) to a shadow band across the road; -1 means none seen."""
@@ -813,6 +1161,10 @@ class LineFollower(Node):
             return False
 
         if self.zone_state == 'HOLD':
+            # The mission holds us in place while it talks to the server; the
+            # rules penalise leaving a zone before the assignment arrives.
+            if self.get_parameter('mission_enable').value and self.mission.hold_position:
+                return True
             if (now - self.zone_hold_t0).nanoseconds / 1e9 >= \
                     float(self.get_parameter('zone_hold_sec').value):
                 self.get_logger().info(f'[ZONE] leaving {self.zone_target}')
@@ -853,6 +1205,12 @@ class LineFollower(Node):
         # armed and the reason string records which one actually fired.
         use_lidar  = (not split) or (not is_hospital)
         use_shadow = (not split) or is_hospital
+        # Hospital approaches are shadow-first.  If the roof shade never appears,
+        # arm the lidar rather than sail past the building.
+        if is_hospital and not use_lidar:
+            elapsed = (now - self.zone_t0).nanoseconds / 1e9
+            if elapsed > float(self.get_parameter('zone_hospital_lidar_fallback_sec').value):
+                use_lidar = True
 
         self._zone_dbg = getattr(self, '_zone_dbg', 0) + 1
         if self._zone_dbg % 10 == 0:      # ~5 Hz, so the approach can be traced
@@ -899,6 +1257,10 @@ class LineFollower(Node):
             self.get_logger().info(f'[ZONE] STOP at {self.zone_target} — {reason}')
             self.publisher_zone.publish(String(
                 data=f'{self.zone_target}|stopped|{reason}'))
+            # Hand over to the mission: it verifies this is the right building
+            # before anything is transmitted.
+            if self.get_parameter('mission_enable').value:
+                self.mission.on_zone_reached(self.zone_target, now)
         return True
 
     def publish_drive_commands(self):
@@ -909,6 +1271,13 @@ class LineFollower(Node):
         if dt > timeout_sec:
             self.target_speed = 0.0
             self.target_turn  = 0.0
+
+        # Mission timeouts (server ack / assignment / INVALID creep).
+        if self.get_parameter('mission_enable').value:
+            self.mission.tick(now)
+
+        # Junction turn window (armed when a sign board drops out of view).
+        self._update_turn(now)
 
         # Zone stop owns the throttle while approaching or holding at a building.
         zone_active = self._update_zone_stop(now)
@@ -1108,7 +1477,9 @@ class LineFollower(Node):
         self.pub_apf_correction.publish(Float32(data=float(self.apf_raw_correction)))
 
     def server_communication_callback(self, message):
-        if message.dest == 1:
+        if self.get_parameter('mission_enable').value:
+            self.mission.on_server(message, self.get_clock().now())
+        elif message.dest == 1:
             self.get_logger().info(f"Server message: {message.msg}")
 
     def send_server_update(self, text_msg: str):
@@ -1121,20 +1492,20 @@ class LineFollower(Node):
         self.publisher_server.publish(srv)
 
     def qr_detection_callback(self, message):
-        pass
+        """Keep the raw payload so the first server message can quote it exactly."""
+        if self.get_parameter('mission_enable').value:
+            self.mission.on_qr(message.data)
 
     def sign_board_callback(self, message):
-        sign_text = message.data.lower()
-        intent_msg = String()
-        if 'left' in sign_text:
-            intent_msg.data = 'left'
-            self.publisher_turn_intent.publish(intent_msg)
-        elif 'right' in sign_text:
-            intent_msg.data = 'right'
-            self.publisher_turn_intent.publish(intent_msg)
-        elif 'straight' in sign_text:
-            intent_msg.data = 'straight'
-            self.publisher_turn_intent.publish(intent_msg)
+        """Turn the board's letter->arrow map into a turn for the current target.
+
+        The detector publishes "A=L B=U C=L X=R Y=L Z=U"; the old code searched
+        that string for the words 'left'/'right'/'straight', which never appear,
+        so /turn_intent was never published.  Now the map is parsed and indexed
+        by the letter the mission is actually heading for.
+        """
+        if self.get_parameter('mission_enable').value:
+            self.mission.on_sign_board(message.data)
 
 
 def main(args=None):
