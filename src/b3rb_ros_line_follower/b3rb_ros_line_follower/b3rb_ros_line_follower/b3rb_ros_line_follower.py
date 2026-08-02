@@ -1144,15 +1144,22 @@ class LineFollower(Node):
         reason = None
 
         is_hospital = bool(self.zone_target and self.zone_target.startswith('HOSPITAL'))
-        split = bool(self.get_parameter('zone_split_by_type').value)
-        use_lidar  = (not split) or (not is_hospital)
-        use_shadow = (not split) or is_hospital
-        # Hospital approaches are shadow-first.  If the roof shade never appears,
-        # arm the lidar rather than sail past the building.
-        if is_hospital and not use_lidar:
-            elapsed = (now - self.zone_t0).nanoseconds / 1e9
-            if elapsed > float(self.get_parameter('zone_hospital_lidar_fallback_sec').value):
-                use_lidar = True
+        # --- CAMERA (SHADOW) STOP DISABLED — LIDAR-ONLY TEST -----------------
+        # Hospitals normally stop shadow-first, with the lidar armed only as a
+        # 7 s fallback.  For this test the lidar is armed immediately on every
+        # building and the shadow trigger below is commented out.  Restore the
+        # commented lines to bring the camera stop back.
+        use_lidar  = True
+        use_shadow = False
+        # split = bool(self.get_parameter('zone_split_by_type').value)
+        # use_lidar  = (not split) or (not is_hospital)
+        # use_shadow = (not split) or is_hospital
+        # # Hospital approaches are shadow-first.  If the roof shade never appears,
+        # # arm the lidar rather than sail past the building.
+        # if is_hospital and not use_lidar:
+        #     elapsed = (now - self.zone_t0).nanoseconds / 1e9
+        #     if elapsed > float(self.get_parameter('zone_hospital_lidar_fallback_sec').value):
+        #         use_lidar = True
 
         self._zone_dbg = getattr(self, '_zone_dbg', 0) + 1
         if self._zone_dbg % 10 == 0:      # so the approach can be traced
@@ -1183,13 +1190,14 @@ class LineFollower(Node):
         # Hospital roof shadow — the brute-force trigger.  The roof overhang
         # throws a band of shade across the road right at the building, so a
         # band appearing within zone_shadow_stop_m is a hard stop.
-        if (reason is None and use_shadow
-                and bool(self.get_parameter('zone_shadow_enable').value)
-                and is_hospital
-                and self.shadow_distance is not None
-                and self.shadow_distance <= float(
-                    self.get_parameter('zone_shadow_stop_m').value)):
-            reason = f'SHADOW: hospital roof shade {self.shadow_distance:.2f} m ahead'
+        # COMMENTED OUT for the lidar-only test (see use_shadow above).
+        # if (reason is None and use_shadow
+        #         and bool(self.get_parameter('zone_shadow_enable').value)
+        #         and is_hospital
+        #         and self.shadow_distance is not None
+        #         and self.shadow_distance <= float(
+        #             self.get_parameter('zone_shadow_stop_m').value)):
+        #     reason = f'SHADOW: hospital roof shade {self.shadow_distance:.2f} m ahead'
 
         # Arrival test 2 — BACKSTOP ONLY, and deliberately late.
         # When the QR is still readable the building is still AHEAD of us, so the
