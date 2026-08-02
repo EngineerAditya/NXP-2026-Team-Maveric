@@ -711,7 +711,7 @@ class LineFollower(Node):
         self.declare_parameter('stanley_k_soft',   1.0)   # Softening constant (m/s)
         self.declare_parameter('stanley_k_ff',     0.0)   # Curvature feed-forward gain
         self.declare_parameter('stanley_kd_yaw',   0.0)   # Yaw-rate damping gain (0 = disabled)
-        self.declare_parameter('min_speed',        0.25)
+        self.declare_parameter('min_speed',        0.5)
         self.declare_parameter('max_speed',        1.50)  # m/s — see SPEED_MAX note
         self.declare_parameter('a_lat_max',        2.5)   # Cornering lateral-accel budget (m/s^2)
         self.declare_parameter('lookahead_min',    0.15)
@@ -740,8 +740,20 @@ class LineFollower(Node):
         self.declare_parameter('zone_stop_enable',    True)
         self.declare_parameter('zone_creep_speed',    0.55)  # m/s once a building is identified
         self.declare_parameter('zone_width_tol',      0.05)  # m tolerance on "lidar range == road width"
-        self.declare_parameter('zone_side_halfwidth', 15.0)  # deg either side of abeam to search
+        # The sector must be wide enough to see the WHOLE building face at road
+        # width, or the centring test below saturates on long buildings.  With
+        # centring on, a wide sector no longer causes early stops — the midpoint
+        # condition decides, not first contact.
+        self.declare_parameter('zone_side_halfwidth', 40.0)  # deg either side of abeam to search
         self.declare_parameter('zone_min_rays',       5)     # rays that must agree — rejects thin-post spikes
+        # Stop when the wall's angular midpoint reaches perpendicular, i.e. the
+        # rover is abeam of the CENTRE of the visible face, whatever its length.
+        # False restores the old behaviour of stopping at first contact with the
+        # leading edge.  The offset trims the resting point: positive = stop
+        # while the midpoint is still ahead (further back), negative = let it
+        # drift behind perpendicular first (further forward).
+        self.declare_parameter('zone_center_stop',       True)
+        self.declare_parameter('zone_center_offset_deg', 0.0)
         self.declare_parameter('zone_backstop_sec',   5.0)   # s after the QR vanishes before the camera-only backstop stops us
         self.declare_parameter('zone_hold_sec',       3.0)   # s to sit still in the zone
         self.declare_parameter('zone_cooldown_sec',   25.0)  # s before the same building can re-trigger
@@ -750,7 +762,11 @@ class LineFollower(Node):
         # A hospital's overhanging roof throws a shadow band across the road.
         # edge_vectors reports how far ahead it is on /shadow_distance.
         self.declare_parameter('zone_shadow_enable',  True)
-        self.declare_parameter('zone_shadow_stop_m',  1.50)  # stop while the band is still this far ahead; larger = stops earlier
+        # /shadow_distance saturates at D_NEAR (0.45 m, the closest ground the
+        # camera can see), so 0.50 fires only once the shade fills the bottom of
+        # the view — i.e. the rover's nose is already inside the band.  Must
+        # stay above 0.45 or the trigger can never fire.
+        self.declare_parameter('zone_shadow_stop_m',  -1.0)
         # Patients stop on the lidar trigger, hospitals on the roof-shadow
         # trigger.  Set False to arm both and let whichever fires first win.
         self.declare_parameter('zone_split_by_type', True)
@@ -1030,6 +1046,35 @@ class LineFollower(Node):
         hits.sort()
         return hits[n - 1]          # n-th nearest: robust to isolated spikes
 
+    def _side_wall_centre_offset(self, side, max_lateral):
+        """Angular midpoint of the wall abeam on `side`, in degrees.
+
+        Positive = the visible face lies mostly AHEAD of perpendicular,
+        negative = mostly behind; zero = the rover is abeam of its centre.
+        Uses the perpendicular component r*cos(a) to accept oblique rays, so a
+        flat wall is kept whole rather than trimmed to the rays near abeam.
+        None until zone_min_rays rays hit a surface within max_lateral.
+        """
+        scan = self.latest_scan
+        if scan is None or not scan.ranges:
+            return None
+        half = math.radians(float(self.get_parameter('zone_side_halfwidth').value))
+        centre = PI / 2.0 if side == 'L' else -PI / 2.0
+        sign = -1.0 if side == 'L' else 1.0   # maps "toward the nose" to +ve
+        offs = []
+        for i, r in enumerate(scan.ranges):
+            if not math.isfinite(r) or r <= scan.range_min or r >= scan.range_max:
+                continue
+            a = scan.angle_min + i * scan.angle_increment
+            a = math.atan2(math.sin(a - centre), math.cos(a - centre))
+            if abs(a) > half or r * math.cos(a) > max_lateral:
+                continue
+            offs.append(sign * math.degrees(a))
+        if len(offs) < int(self.get_parameter('zone_min_rays').value):
+            return None
+        offs.sort()
+        return offs[len(offs) // 2]
+
     def _side_ray_count(self, side):
         """How many rays actually return anything abeam — diagnostic only."""
         scan = self.latest_scan
@@ -1045,6 +1090,15 @@ class LineFollower(Node):
             if abs(math.atan2(math.sin(a - centre), math.cos(a - centre))) <= half:
                 n += 1
         return n
+
+    def _fmt_centre_off(self, lateral, width):
+        """Centre offset for the approach trace, or 'none' while unavailable."""
+        if lateral is None or width is None or self.zone_side is None:
+            return 'none'
+        off = self._side_wall_centre_offset(
+            self.zone_side,
+            width + float(self.get_parameter('zone_width_tol').value))
+        return 'none' if off is None else f'{off:+.1f}deg'
 
     def _update_zone_stop(self, now):
         """Drive the zone state machine.  Returns True while it owns the throttle."""
@@ -1107,12 +1161,24 @@ class LineFollower(Node):
                 f'lidar_abeam={"none" if lateral is None else f"{lateral:.2f}"} '
                 f'road_width={"none" if width is None else f"{width:.2f}"} '
                 f'rays={self._side_ray_count(self.zone_side)} '
+                f'centre_off={self._fmt_centre_off(lateral, width)} '
                 f'shadow={"none" if self.shadow_distance is None else f"{self.shadow_distance:.2f}"}')
 
         if use_lidar and lateral is not None and width is not None:
-            if lateral <= width + float(self.get_parameter('zone_width_tol').value):
-                reason = (f'LIDAR: {lateral:.2f} m abeam reached road width '
-                          f'{width:.2f} m')
+            gate = width + float(self.get_parameter('zone_width_tol').value)
+            if lateral <= gate:
+                if not bool(self.get_parameter('zone_center_stop').value):
+                    reason = (f'LIDAR: {lateral:.2f} m abeam reached road width '
+                              f'{width:.2f} m')
+                else:
+                    # The wall is alongside; keep creeping until its angular
+                    # midpoint crosses perpendicular, so we halt abeam of the
+                    # centre of the face rather than at its leading edge.
+                    off = self._side_wall_centre_offset(self.zone_side, gate)
+                    if off is not None and off <= float(
+                            self.get_parameter('zone_center_offset_deg').value):
+                        reason = (f'LIDAR: wall centred abeam ({off:+.1f} deg), '
+                                  f'{lateral:.2f} m at road width {width:.2f} m')
 
         # Hospital roof shadow — the brute-force trigger.  The roof overhang
         # throws a band of shade across the road right at the building, so a
