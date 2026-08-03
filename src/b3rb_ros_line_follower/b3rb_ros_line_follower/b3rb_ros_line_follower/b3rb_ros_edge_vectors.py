@@ -63,8 +63,10 @@ BEV_W  = 240      # BEV width  (px)
 BEV_H  = 360      # BEV height (px)
 
 # Forward distances (m) at which the centreline is sampled for the output curve.
-# All must be strictly less than D_FAR.
-SAMPLE_D = (0.60, 1.00, 1.50)
+# All must be strictly less than D_FAR.  The far point sets the preview horizon:
+# 1.80 m is ~1.06 s at 1.7 m/s, so curvature-based braking can begin before the
+# rover enters the turn (1.50 m gave only 0.88 s).
+SAMPLE_D = (0.60, 1.20, 1.80)
 
 
 class EdgeVectorsPublisher(Node):
@@ -74,13 +76,13 @@ class EdgeVectorsPublisher(Node):
         # Tunable parameters.
         self.declare_parameter('camera_height_m', 0.196)   # camera height above ground (m); tune until a straight road's borders are vertical in the BEV
         self.declare_parameter('dark_thresh', 50)         # intensity at/below which a pixel is a border or obstacle (0-255)
-        self.declare_parameter('alpha_poly', 0.42)         # centreline EMA weight for the newest frame (0 = frozen, 1 = no smoothing)
+        self.declare_parameter('alpha_poly', 0.50)         # centreline EMA weight for the newest frame (0 = frozen, 1 = no smoothing); raised for 1.7 m/s, where EMA lag steers late into turns
         self.declare_parameter('min_track_rows', 8)        # minimum tracked rows required to accept a fit
         self.declare_parameter('obstacle_min_width_px', 2.5) # corridor narrower than this (px) is treated as blocked
         self.declare_parameter('intersection_width_factor', 1.9)  # width-ratio junction threshold (reserved for tuning)
-        self.declare_parameter('intersection_confirm', 4)  # consecutive open-road frames before the intersection flag latches
+        self.declare_parameter('intersection_confirm', 3)  # consecutive open-road frames before the intersection flag latches; each frame of hysteresis is ~10-17 cm at 1.7 m/s
         self.declare_parameter('default_turn_intent', 'straight')  # branch preference at junctions until /turn_intent overrides it
-        self.declare_parameter('turn_hold_sec', 6.0)  # how long the branch bias stays active after the last sign-board decision
+        self.declare_parameter('turn_hold_sec', 4.5)  # how long the branch bias stays active after the last sign-board decision; the window covers distance, so it shortens as speed rises — a stale bias past the junction causes wobble
         self.turn_intent = self.get_parameter('default_turn_intent').value
         self._turn_intent_ns = None    # stamp of the last left/right decision; None = no active turn window
         # Roof-shadow detector.  A hospital's overhanging roof throws a band of
@@ -364,9 +366,9 @@ class EdgeVectorsPublisher(Node):
             # Optional lateral bias toward the commanded branch at a junction.
             if result['intersection']:
                 if self.turn_intent == 'left':
-                    L += 0.20
+                    L += 0.30
                 elif self.turn_intent == 'right':
-                    L -= 0.20
+                    L -= 0.30
             dxdby = 2.0 * a * by + b
             if i == 0 and near_slope is not None:      # use the local slope for the near heading
                 dxdby = near_slope
