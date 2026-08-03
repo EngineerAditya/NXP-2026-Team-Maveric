@@ -13,15 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from __future__ import annotations
-
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 import math
 import re
 import numpy as np
 from enum import Enum
-from typing import Tuple, List, Optional, Dict
+from typing import Tuple, List, Optional, Set, Dict
 
 from sensor_msgs.msg import Joy, LaserScan
 from std_msgs.msg import String, Float32, Bool
@@ -30,49 +29,50 @@ from nav_msgs.msg import Odometry
 from synapse_msgs.msg import BezierTrajectory, ServerCommunication
 
 QOS_PROFILE_DEFAULT = 10
+# Latched QoS for the sign-board chain: this node starts last (8 s launch
+# delay), so board readings published before then are only delivered if the
+# topic is TRANSIENT_LOCAL on both ends.
+QOS_LATCHED = QoSProfile(
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+)
 PI = math.pi
 
 # Control bounds
-#
-# Joy axes[1] is NOT a normalised fraction — cerebri's b3rb manual mixer computes
-#   omega_fwd = CONFIG_CEREBRI_B3RB_MAX_VELOCITY_MM_S/1000 * axes[1] / wheel_radius
-# with MAX_VELOCITY_MM_S = 1000, so axes[1] is numerically metres/second.
-# Nothing in the chain (this node, synapse_ros, cerebri manual.c/mixing.c, or the
-# Gazebo joint limits of velocity=1000/effort=1000) clamps it to 1.0, so the top
-# speed is set purely by max_speed below.
 SPEED_MIN = 0.0
-SPEED_MAX = 1.5
+SPEED_MAX = 1.0
 TURN_MIN  = -1.0
 TURN_MAX  =  1.0
 
 # Bezier sampling resolution
 N_PATH_SAMPLES = 50
 
-# The QR payload looks like "{LOC: PATIENT_1}".  The server speaks single
-# letters, and the sign boards are labelled with the same letters, so the
-# letter is the common currency between QR, signs and server.
-LOC_RE = re.compile(r'([A-Z]+_HOSPITAL_\d+|FAKE_HOSPITAL_\d+|HOSPITAL_\d+|PATIENT_\d+)')
-LETTER_TO_BUILDING = {'A': 'PATIENT_1', 'B': 'PATIENT_2', 'C': 'PATIENT_3',
-                      'X': 'HOSPITAL_1', 'Y': 'HOSPITAL_2', 'Z': 'HOSPITAL_3'}
-BUILDING_TO_LETTER = {v: k for k, v in LETTER_TO_BUILDING.items()}
-PATIENT_LETTERS  = ('A', 'B', 'C')
-HOSPITAL_LETTERS = ('X', 'Y', 'Z')
-ARROW_TO_INTENT = {'L': 'left', 'R': 'right', 'U': 'straight'}
+# QR Location mappings
+LOC_RE = re.compile(r'\{LOC:\s*([A-Z_0-9]+)\}', re.IGNORECASE)
+BUILDING_TO_LETTER = {
+    'PATIENT_1': 'a', 'PATIENT_2': 'b', 'PATIENT_3': 'c',
+    'HOSPITAL_1': 'x', 'HOSPITAL_2': 'y', 'HOSPITAL_3': 'z',
+    'PARKING': 'park'
+}
 
-
-class MissionPhase(Enum):
-    PATIENT  = 1       # hunting a patient building
-    HOSPITAL = 2       # carrying a patient to the assigned hospital
-    PARK     = 3       # all three delivered, heading for the parking bonus
-    DONE     = 4
+# Signboard mappings
+ARROW_MAP = {'L': 'left', 'R': 'right', 'U': 'straight'}
 
 
 class MissionState(Enum):
-    SEEKING            = 1   # driving, looking for the current target
-    WAITING_ACK        = 2   # arrival sent, waiting for the server's ack=1
-    WAITING_ASSIGNMENT = 3   # acked; MUST hold inside the zone until the next target
-    INVALID_CREEP      = 4   # server said INVALID: nudge forward, then retry once
-    COMPLETE           = 5
+    SEEKING = 1
+    WAITING_ACK = 2
+    WAITING_ASSIGNMENT = 3
+    EXIT = 4
+
+
+class MissionPhase(Enum):
+    """Tracks what kind of building the rover is currently hunting."""
+    PATIENT = 1   # seeking a patient building QR
+    HOSPITAL = 2  # delivering to an assigned hospital
+    PARK = 3      # heading to the parking zone
 
 
 class TrajectoryFollower:
@@ -87,65 +87,60 @@ class TrajectoryFollower:
         self.alpha_ema  = alpha_ema
 
         # Filtered Bezier control points (x, y) for C0, C1, C2
-        self.fc0 = self.fc1 = self.fc2 = None
+        self.fc0 = None
+        self.fc1 = None
+        self.fc2 = None
 
         # Pre-computed when trajectory is updated
-        self.sampled_path  = []   # list of (x, y) – physical metres
-        self.arc_lengths   = []   # cumulative arc length at each sample
-        self.curvatures    = []   # curvature κ at each sample (signed)
-        self.headings      = []   # heading angle at each sample (rad)
+        self.sampled_path: List[Tuple[float, float]] = []
+        self.arc_lengths: List[float]   = []
+        self.curvatures: List[float]    = []
+        self.headings: List[float]      = []
 
         self.total_arc_length = 0.0
 
-    # ------------------------------------------------------------------
-    # Update + cache
-    # ------------------------------------------------------------------
-
-    def update_trajectory(self, c0, c1, c2):
+    def update_trajectory(self, c0: Tuple[float, float], c1: Tuple[float, float], c2: Tuple[float, float]) -> None:
         """EMA-filter the incoming Bezier points, then re-sample everything."""
-        c0, c1, c2 = np.array(c0), np.array(c1), np.array(c2)
+        nc0, nc1, nc2 = np.array(c0), np.array(c1), np.array(c2)
 
         if self.fc0 is None:
-            self.fc0, self.fc1, self.fc2 = c0, c1, c2
+            self.fc0, self.fc1, self.fc2 = nc0, nc1, nc2
         else:
+            if self.alpha_ema == 1.0 and np.allclose(self.fc0, nc0) and np.allclose(self.fc1, nc1) and np.allclose(self.fc2, nc2):
+                return
+                
             a = self.alpha_ema
-            self.fc0 = a * c0 + (1 - a) * self.fc0
-            self.fc1 = a * c1 + (1 - a) * self.fc1
-            self.fc2 = a * c2 + (1 - a) * self.fc2
+            self.fc0 = a * nc0 + (1 - a) * self.fc0
+            self.fc1 = a * nc1 + (1 - a) * self.fc1
+            self.fc2 = a * nc2 + (1 - a) * self.fc2
 
         self._resample()
 
-    def _resample(self):
+    def _resample(self) -> None:
         """Pre-compute sampled path, arc lengths, curvatures, and headings."""
         n = N_PATH_SAMPLES
         ts = np.linspace(0.0, 1.0, n)
 
-        # Quadratic Bezier position
         P0, P1, P2 = self.fc0, self.fc1, self.fc2
         pts = (np.outer((1 - ts)**2, P0) +
                np.outer(2 * (1 - ts) * ts, P1) +
-               np.outer(ts**2, P2))          # shape (n, 2)
+               np.outer(ts**2, P2))
 
-        # First derivative B'(t) = 2(1-t)(P1-P0) + 2t(P2-P1)
         dp = (np.outer(2 * (1 - ts), P1 - P0) +
-              np.outer(2 * ts, P2 - P1))      # (n, 2)
+              np.outer(2 * ts, P2 - P1))
 
-        # Second derivative B''(t) = 2(P2 - 2P1 + P0)  (constant)
-        ddp = 2.0 * (P2 - 2 * P1 + P0)       # (2,)
+        ddp = 2.0 * (P2 - 2 * P1 + P0)
 
-        # Arc lengths (cumulative)
         diffs = np.diff(pts, axis=0)
         seg_lens = np.hypot(diffs[:, 0], diffs[:, 1])
         arc = np.concatenate([[0.0], np.cumsum(seg_lens)])
 
-        # Curvature κ = (x'y'' - y'x'') / (x'^2 + y'^2)^1.5
         x_dot, y_dot = dp[:, 0], dp[:, 1]
         x_ddot, y_ddot = ddp[0], ddp[1]
         denom = (x_dot**2 + y_dot**2)**1.5
         denom = np.where(denom < 1e-8, 1e-8, denom)
         kappa = (x_dot * y_ddot - y_dot * x_ddot) / denom
 
-        # Heading  θ = atan2(dy, dx)
         headings = np.arctan2(dp[:, 1], dp[:, 0])
 
         self.sampled_path      = list(map(tuple, pts))
@@ -154,15 +149,10 @@ class TrajectoryFollower:
         self.headings          = headings.tolist()
         self.total_arc_length  = float(arc[-1])
 
-    # ------------------------------------------------------------------
-    # Lookahead
-    # ------------------------------------------------------------------
-
-    def get_lookahead(self, lookahead_dist: float):
+    def get_lookahead(self, lookahead_dist: float) -> Tuple[Tuple[float, float], float, float, float]:
         """
         Return (point, t_param, curvature, heading) at arc-length distance
         `lookahead_dist` along the path.
-        Falls back to the end of the path if it is shorter than `lookahead_dist`.
         """
         if not self.sampled_path:
             return (0.0, 0.0), 0.0, 0.0, 0.0
@@ -171,7 +161,6 @@ class TrajectoryFollower:
         n   = len(arc)
         target = min(lookahead_dist, arc[-1])
 
-        # Binary search for the bounding segment
         lo, hi = 0, n - 1
         while lo + 1 < hi:
             mid = (lo + hi) // 2
@@ -180,7 +169,6 @@ class TrajectoryFollower:
             else:
                 hi = mid
 
-        # Linear interpolation within the segment
         seg_len = arc[hi] - arc[lo]
         if seg_len < 1e-9:
             frac = 0.0
@@ -192,12 +180,13 @@ class TrajectoryFollower:
         pt = (px + frac * (ex - px), py + frac * (ey - py))
 
         # Actual Bezier parametric t (not just segment fraction)
+        # Note: This is correct only because the Bezier is sampled uniformly in t
+        # (via np.linspace). If we change to arc-length-uniform sampling,
+        # this formula will break.
         t_param = (lo + frac) / max(n - 1, 1)
 
-        # Interpolate curvature (scalar — no wrap issue)
         kappa = self.curvatures[lo] + frac * (self.curvatures[hi] - self.curvatures[lo])
 
-        # Heading: use atan2-based angular interpolation to avoid ±π wrap-around
         h_lo = self.headings[lo]
         h_hi = self.headings[hi]
         sin_h = math.sin(h_lo) + frac * (math.sin(h_hi) - math.sin(h_lo))
@@ -205,10 +194,6 @@ class TrajectoryFollower:
         heading = math.atan2(sin_h, cos_h)
 
         return pt, t_param, kappa, heading
-
-    # ------------------------------------------------------------------
-    # Curvature at lookahead
-    # ------------------------------------------------------------------
 
     def curvature_at_lookahead(self, lookahead_dist: float) -> float:
         _, _, kappa, _ = self.get_lookahead(lookahead_dist)
@@ -218,14 +203,6 @@ class TrajectoryFollower:
 class StanleyController:
     """
     Stanley path tracking controller.
-    steering = heading_error + arctan(k_e * cross_track_error / speed)
-
-    Much more sensitive to road curvature than Pure Pursuit because it uses
-    the HEADING of the lane (from polynomial derivative) directly, not a
-    far lookahead point whose y-displacement is tiny on gentle curves.
-
-    Wheelbase measured from simulator SDF:
-      front axle x = +0.112 m, rear axle x = -0.1135 m → L = 0.2255 m
     """
 
     def __init__(self, max_steer_angle: float, k_e: float = 0.5,
@@ -233,43 +210,29 @@ class StanleyController:
                  k_ff: float = 0.0, kd_yaw: float = 0.0,
                  wheelbase: float = 0.225):
         self.max_steer_angle = max_steer_angle
-        self.k_e             = k_e         # Cross-track gain
+        self.k_e             = k_e
         self.max_steer_rate  = max_steer_rate
-        self.k_soft          = k_soft      # Softening constant (m/s) — prevents over-sensitivity at low speed
-        self.k_ff            = k_ff        # Curvature feed-forward gain
-        self.kd_yaw          = kd_yaw      # Yaw-rate damping gain
-        self.wheelbase       = wheelbase   # Rover wheelbase (m)
+        self.k_soft          = k_soft
+        self.k_ff            = k_ff
+        self.kd_yaw          = kd_yaw
+        self.wheelbase       = wheelbase
         self.prev_turn       = 0.0
 
     def compute_steering(self, heading: float, cte: float, speed: float, dt: float,
                          kappa: float = 0.0, omega_meas: float = 0.0) -> float:
-        """
-        heading    : desired road heading at the near point (rad, from polynomial dx/dy)
-        cte        : cross-track error at the near point (m, positive = rover is left of center)
-        speed      : current forward speed (m/s)
-        dt         : time elapsed since last call (s)
-        kappa      : path curvature at lookahead (1/m) — for feed-forward
-        omega_meas : measured yaw rate from odometry (rad/s) — for damping
-        """
-        # k_soft prevents division-by-zero AND over-sensitivity at low speed
-        # (paper's Eq. 5: atan2(k_e * e, k_soft + v))
         v = self.k_soft + speed
 
-        # Stanley CTE correction
         steer = heading + math.atan2(self.k_e * cte, v)
 
-        # Curvature feed-forward — turns wheels into curves proactively (paper's ψss)
         if abs(self.k_ff) > 1e-6:
             steer += self.k_ff * math.atan(kappa * self.wheelbase)
 
-        # Yaw-rate damping — suppresses oscillation on curve entry/exit
         if abs(self.kd_yaw) > 1e-6:
-            omega_traj = kappa * speed   # desired yaw rate on the path
+            omega_traj = kappa * speed
             steer -= self.kd_yaw * (omega_meas - omega_traj)
 
         raw_turn = max(TURN_MIN, min(TURN_MAX, steer / self.max_steer_angle))
 
-        # Rate limiter
         max_delta = self.max_steer_rate * dt
         delta = raw_turn - self.prev_turn
         delta = max(-max_delta, min(max_delta, delta))
@@ -280,64 +243,50 @@ class StanleyController:
 
 class SpeedController:
     """
-    Lateral-acceleration-limited speed control with confidence gating and
+    Nonlinear curvature-based speed control with confidence gating and
     CTE-based boundary protection.
-
-    If the rover drifts far enough off-center its speed is reduced
-    proportionally — preventing it from running out of the lane at pace.
     """
 
     def __init__(self, min_speed: float, max_speed: float,
                  cte_brake_start: float = 0.12,
                  cte_brake_full:  float = 0.30,
-                 a_lat_max:       float = 2.5):
+                 curve_speed_k: List[float] = None,
+                 curve_speed_v: List[float] = None):
         self.min_speed       = min_speed
         self.max_speed       = max_speed
-        # CTE (m) at which braking begins / reaches zero speed
         self.cte_brake_start = cte_brake_start
         self.cte_brake_full  = cte_brake_full
-        # Lateral acceleration budget (m/s^2) used to bound cornering speed
-        self.a_lat_max       = a_lat_max
+        
+        if curve_speed_k is None or curve_speed_v is None:
+            self.curve_speed_map = [
+                (0.00, 1.00), (0.30, 0.50), (1.00, 0.325), (2.00, 0.225), (4.00, 0.10)
+            ]
+        else:
+            self.curve_speed_map = list(zip(curve_speed_k, curve_speed_v))
 
-    def _curvature_speed(self, curvature: float) -> float:
-        """
-        Absolute cornering speed limit (m/s) from the lateral-acceleration budget:
-            a_lat = v^2 * |kappa|   ->   v = sqrt(a_lat_max / |kappa|)
-
-        This replaces the old CURVE_SPEED_MAP table of *fractions* of max_speed.
-        A fraction table is wrong once max_speed is raised: it scales cornering
-        speed by the same factor as straight-line speed, which the tyres cannot
-        absorb.  The model's rear/front wheel friction is mu=1.0 longitudinal but
-        mu2=0.5 LATERAL (b3rb model.sdf), i.e. slip begins near 0.5g ~ 4.9 m/s^2,
-        so a_lat_max must stay well under that.
-
-        Note the reported kappa inherits any scale error in the perception BEV;
-        with camera_height_m=0.196 (see b3rb_ros_edge_vectors.py) distances read
-        ~29% high, so kappa reads ~29% LOW and this limit is ~14% optimistic.
-        The default a_lat_max keeps margin for that; raise it once the camera
-        height is corrected to 0.152 m.
-        """
+    def _curvature_fraction(self, curvature: float) -> float:
         k = abs(curvature)
-        if k < 1e-6:
-            return self.max_speed
-        return math.sqrt(self.a_lat_max / k)
+        bps = self.curve_speed_map
+        if k <= bps[0][0]:
+            return bps[0][1]
+        if k >= bps[-1][0]:
+            return bps[-1][1]
+        for i in range(len(bps) - 1):
+            k0, s0 = bps[i]
+            k1, s1 = bps[i + 1]
+            if k0 <= k <= k1:
+                frac = (k - k0) / (k1 - k0)
+                return s0 + frac * (s1 - s0)
+        return 0.0
 
     def _confidence_fraction(self, confidence: float) -> float:
-        # Raised stop floor from 0.20 → 0.25: rover brakes sooner on lane loss
         if confidence >= 0.90:
             return 1.00
         if confidence < 0.25:
             return 0.00
-        # Linear interpolation between 0.25 and 0.9
         return (confidence - 0.25) / (0.90 - 0.25) * (1.00 - 0.40) + 0.40
 
     def _cte_fraction(self, cte: float) -> float:
-        """
-        Boundary-protection speed gate.
-        1.0 when |CTE| <= cte_brake_start (rover is near centre).
-        0.0 when |CTE| >= cte_brake_full  (rover is dangerously far out).
-        Linear ramp in between so corrections happen gradually.
-        """
         c = abs(cte)
         if c <= self.cte_brake_start:
             return 1.0
@@ -346,347 +295,432 @@ class SpeedController:
         return 1.0 - (c - self.cte_brake_start) / (self.cte_brake_full - self.cte_brake_start)
 
     def compute_speed(self, curvature: float, confidence: float = 1.0,
-                      cte: float = 0.0, at_intersection: bool = False) -> float:
-        # v_curve is an ABSOLUTE speed (m/s), not a fraction — see _curvature_speed.
-        v_curve   = self._curvature_speed(curvature)
+                      cte: float = 0.0, at_intersection: bool = False,
+                      **kwargs) -> float:
+        spd_frac  = self._curvature_fraction(curvature)
         conf_frac = self._confidence_fraction(confidence)
         cte_frac  = self._cte_fraction(cte)
 
-        # Hard stop on lane-loss — don't floor to min_speed.
         if conf_frac <= 0.0:
             return 0.0
 
         effective_cte_frac = 1.0 if at_intersection else cte_frac
-        speed = min(self.max_speed, v_curve) * conf_frac * effective_cte_frac
+        speed = self.max_speed * min(spd_frac, conf_frac, effective_cte_frac)
         return float(max(self.min_speed, min(self.max_speed, speed)))
 
 
 class APFController:
     """
     Artificial Potential Fields (APF) obstacle avoidance.
-
-    Only the REPULSIVE component is computed and blended on top of the
-    Stanley lane-following signal.  The camera/Stanley controller provides
-    the implicit attractive force; APF pushes the rover away from obstacles.
-
-    Coordinate convention (ROS body frame):  x = forward, y = left.
-    LaserScan angle convention:  theta = 0 points forward; CCW positive.
     """
 
     def __init__(self, k_rep: float, d_max: float, d_max_intersect: float,
-                 angle_min_deg: float = -120.0, angle_max_deg: float = 120.0):
+                 angle_min_deg: float = -120.0, angle_max_deg: float = 120.0,
+                 min_dist: float = 0.05):
         self.k_rep            = k_rep
         self.d_max            = d_max
         self.d_max_intersect  = d_max_intersect
         self.angle_min_rad    = math.radians(angle_min_deg)
         self.angle_max_rad    = math.radians(angle_max_deg)
+        self.min_dist         = min_dist
 
-    def compute_repulsion(self, scan_msg, at_intersection: bool = False):
-        """
-        Accumulate repulsive forces from all LiDAR rays inside d_max.
-
-        Parameters
-        ----------
-        scan_msg        : sensor_msgs/LaserScan  (may be None -> returns zeros)
-        at_intersection : when True, uses d_max_intersect so gantry posts
-                          don't generate huge repulsion and block the rover.
-
-        Returns
-        -------
-        rep_fx        : forward component of repulsion  (+ = pushed forward)
-        rep_fy        : lateral component of repulsion  (+ = pushed left)
-        rep_magnitude : scalar magnitude -- for speed gating & lookahead gate
-        """
+    def compute_repulsion(self, scan_msg: Optional[LaserScan], at_intersection: bool = False) -> Tuple[float, float, float]:
         if scan_msg is None:
             return 0.0, 0.0, 0.0
 
-        rep_fx = 0.0
-        rep_fy = 0.0
         d_max  = self.d_max_intersect if at_intersection else self.d_max
-        angle  = scan_msg.angle_min
-        step   = scan_msg.angle_increment
+        ranges = np.array(scan_msg.ranges)
+        angles = scan_msg.angle_min + np.arange(len(ranges)) * scan_msg.angle_increment
+        
+        valid_mask = (
+            (angles >= self.angle_min_rad) & (angles <= self.angle_max_rad) &
+            np.isfinite(ranges) & (ranges > self.min_dist) & (ranges < d_max)
+        )
+        
+        valid_ranges = ranges[valid_mask]
+        valid_angles = angles[valid_mask]
+        
+        if len(valid_ranges) == 0:
+            return 0.0, 0.0, 0.0
+            
+        f_mag = self.k_rep * (1.0 / valid_ranges - 1.0 / d_max) / (valid_ranges ** 2)
+        # Cap f_mag to prevent explosive forces very close to min_dist
+        max_f_mag = self.k_rep * (1.0 / self.min_dist - 1.0 / d_max) / (self.min_dist ** 2)
+        f_mag = np.clip(f_mag, 0.0, max_f_mag)
+        
+        obs_x = valid_ranges * np.cos(valid_angles)
+        obs_y = valid_ranges * np.sin(valid_angles)
+        
+        norm = np.hypot(obs_x, obs_y) + 1e-9
+        
+        rep_fx = np.sum(-f_mag * obs_x / norm)
+        rep_fy = np.sum(-f_mag * obs_y / norm)
 
-        for r in scan_msg.ranges:
-            angle_cur  = angle
-            angle     += step
-
-            # Gate 1: only process the forward-facing arc
-            if angle_cur < self.angle_min_rad or angle_cur > self.angle_max_rad:
-                continue
-            # Gate 2: reject invalid, min-range clutter, out-of-influence rays
-            if not math.isfinite(r) or r <= 0.05 or r >= d_max:
-                continue
-
-            # Standard APF repulsive magnitude:
-            #   F = k_rep * (1/d - 1/d_max) / d^2
-            f_mag = self.k_rep * (1.0 / r - 1.0 / d_max) / (r * r)
-
-            # Obstacle position in rover body frame
-            obs_x = r * math.cos(angle_cur)   # + = forward
-            obs_y = r * math.sin(angle_cur)   # + = left
-
-            # Unit vector pointing AWAY from the obstacle
-            norm   = math.hypot(obs_x, obs_y) + 1e-9
-            rep_fx += -f_mag * obs_x / norm
-            rep_fy += -f_mag * obs_y / norm
-
-        rep_magnitude = math.hypot(rep_fx, rep_fy)
-        return rep_fx, rep_fy, rep_magnitude
+        rep_magnitude = float(np.hypot(rep_fx, rep_fy))
+        return float(rep_fx), float(rep_fy), rep_magnitude
 
 
 class MissionManager:
     """
-    Mission sequencing and the server handshake.
-
-    Route: spawn -> patient A (always) -> its assigned hospital -> next patient
-    the server names -> ... -> after the third delivery, park.
-
-    The zone stop supplies "we are stopped at building N".  This class decides
-    whether that building is the one we actually want, and only then transmits.
-    It owns nothing about HOW the rover stops - the lidar and shadow triggers are
-    untouched; it only selects which of them is armed via zone_split_by_type.
+    Manages the high-level state machine, target sequencing,
+    QR code detection, sign board commands, and server communication.
     """
-
     def __init__(self, node: Node):
         self.node = node
-        self.phase = MissionPhase.PATIENT
         self.state = MissionState.SEEKING
-        # Hard rule: every run begins by hunting patient A, no matter what.
-        self.target_letter = 'A'
-        self.delivered = 0
-        self.hold_position = False       # keeps the zone stop parked while we talk
+        self.mission_phase = MissionPhase.PATIENT  # start by looking for Patient 1
 
-        self.uid = 0                     # OUR counter; the server runs its own
-        self.attempt = 0                 # which payload format we are trying
-        self.sent_text = ''
-        self.t_sent = None
-        self.t_wait = None
-        self.retries = 0
-        self.invalid_retry_used = False
-        self.t_creep = None
+        # Target tracking — kept separate to avoid ambiguity.
+        # current_patient_target: letter of the patient we are currently hunting ('a', 'b', 'c').
+        # current_hospital_target: letter of the hospital the server assigned ('x', 'y', 'z'),
+        #                          or None when not yet assigned.
+        self.current_patient_target: str = 'A'          # first patient is always 'A'
+        self.current_hospital_target: Optional[str] = None
+        self.used_targets: Set[str] = set()
 
-        self.last_qr_raw: Optional[str] = None   # most recent decoded payload, verbatim
-        self.last_sign_map: Dict[str, str] = {}
+        self.qr_consecutive_count = 0
+        self.last_qr: Optional[str] = None
+        self.qr_thresh = self.node.get_parameter('qr_thresh').value
 
-    # ------------------------------------------------------------------
-    # Target bookkeeping
-    # ------------------------------------------------------------------
+        self.last_sign_arrow: Optional[str] = None
 
-    def target_building(self) -> Optional[str]:
-        return LETTER_TO_BUILDING.get(self.target_letter)
+        self.msg_uid = 10
+        self.last_sent_msg: str = ""
+        self.last_arrival_msg_time = self.node.get_clock().now()
+        self.hold_position = False
+
+        self.server_retry_count = 0
+        self.MAX_RETRIES = 5
+        self.ack_timeout_sec = self.node.get_parameter('ack_timeout_sec').value
+        self.waiting_assignment_timeout_sec = self.node.get_parameter('waiting_assignment_timeout_sec').value
+        self.last_assignment_wait_time: Optional[rclpy.time.Time] = None
+
+        self.front_distance = float('inf')
+        self._drive_log_counter = 0    # throttle debug prints to ~1 Hz
+
+        # QR-confirmed arrival letter, held until the zone stop halts the rover.
+        # The zone stop owns the halt; on_zone_reached consumes this and transmits.
+        self.confirmed_arrival: Optional[str] = None
 
     def wants_building(self, name: Optional[str]) -> bool:
         """True only for the building we are currently hunting."""
-        return name is not None and name == self.target_building()
+        letter = BUILDING_TO_LETTER.get((name or '').upper())
+        if letter is None:
+            return False
+        if self.mission_phase == MissionPhase.PATIENT:
+            active = self.current_patient_target
+        elif self.mission_phase == MissionPhase.HOSPITAL:
+            active = self.current_hospital_target
+        else:
+            return False   # PARK — the parking QR is handled without the zone stop
+        return active is not None and letter.lower() == active.lower()
 
-    def payload_for(self, attempt: int, building: Optional[str]) -> str:
-        """Two accepted forms, tried in order.
-
-        The guide says to send "the exact text from the QR code", but its own
-        handshake diagram shows msg="A".  We cannot satisfy both in one packet,
-        so the raw QR goes first and the letter is the retry.
-        """
-        if attempt <= 0 and self.last_qr_raw:
-            return self.last_qr_raw                         # e.g. "{LOC: PATIENT_1}"
-        return BUILDING_TO_LETTER.get(building, building)   # e.g. "A"
-
-    # ------------------------------------------------------------------
-    # Inputs
-    # ------------------------------------------------------------------
-
-    def on_qr(self, payload: str) -> None:
-        """Remember the raw payload so the first transmission can quote it."""
-        self.last_qr_raw = payload
-
-    def on_sign_board(self, text: str) -> None:
-        """Publish the turn for the CURRENT target letter from a sign map.
-
-        The board is read as 'A=L B=R ...' tokens; the entry for the letter we
-        are hunting becomes the /turn_intent that edge_vectors consumes.
-        """
-        m = {}
-        for tok in text.split():
-            kv = tok.split('=')
-            if len(kv) == 2:
-                m[kv[0].upper()] = kv[1].upper()
-        if not m:
-            return
-        self.last_sign_map = m
-        code = m.get(self.target_letter)
-        intent = ARROW_TO_INTENT.get(code) if code else None
-        if not intent:
-            self.node.get_logger().debug(
-                f'[MISSION] board has no entry for {self.target_letter}: {text}')
-            return
-        self.node.publisher_turn_intent.publish(String(data=intent))
-        self.node.get_logger().info(
-            f'[MISSION] sign says {self.target_letter}={code} -> turn {intent}')
-
-    def verify_here(self, building: Optional[str]) -> Tuple[bool, str]:
-        """The internal check that must pass before we ever transmit.
-
-        Three independent conditions: the zone stop identified a building, that
-        building is the one we are hunting, and the raw QR we decoded agrees with
-        it and is not a decoy.
-        """
-        if building is None or not self.wants_building(building):
-            return False, f'stopped at {building}, want {self.target_building()}'
-        raw = (self.last_qr_raw or '').upper()
-        if 'FAKE' in raw:
-            return False, 'decoy building - refusing to transmit'
-        m = LOC_RE.search(raw)
-        if not m or m.group(1) != building:
-            return False, f'QR text {raw!r} does not confirm {building}'
-        return True, 'verified'
-
-    # ------------------------------------------------------------------
-    # Zone arrival -> transmit
-    # ------------------------------------------------------------------
-
-    def on_zone_reached(self, building: str, now) -> None:
-        """Called once the zone stop is holding at `building`."""
+    def on_zone_reached(self, building: str, now: rclpy.time.Time) -> None:
+        """Called once the zone stop is holding at `building` — transmit here."""
         if self.state != MissionState.SEEKING:
             return
-        ok, why = self.verify_here(building)
-        if not ok:
-            self.node.get_logger().warn(f'[MISSION] not transmitting: {why}')
-            return
-        self.node.get_logger().info(
-            f'[MISSION] verified at {building} ({self.target_letter}) - contacting server')
-        self.hold_position = True
-        self.attempt = 0
-        self.retries = 0
-        self.invalid_retry_used = False
-        self._send_arrival(building, now)
-
-    def _send_arrival(self, building: Optional[str], now) -> None:
-        self.uid = (self.uid % 255) + 1
-        self.sent_text = self.payload_for(self.attempt, building)
-        srv = ServerCommunication()
-        srv.src, srv.dest, srv.uid, srv.ack = 1, 2, self.uid, 0
-        srv.msg = self.sent_text
-        self.node.publisher_server.publish(srv)
-        self.state = MissionState.WAITING_ACK
-        self.t_sent = now
-        self.node.get_logger().info(
-            f'[SERVER->] uid={self.uid} msg={self.sent_text!r} (format {self.attempt})')
-
-    def _send_ack(self, uid: int) -> None:
-        srv = ServerCommunication()
-        srv.src, srv.dest, srv.uid, srv.ack = 1, 2, uid, 1
-        srv.msg = ''
-        self.node.publisher_server.publish(srv)
-        self.node.get_logger().info(f'[SERVER->] ack uid={uid}')
-
-    # ------------------------------------------------------------------
-    # Server messages
-    # ------------------------------------------------------------------
-
-    def on_server(self, message: ServerCommunication, now) -> None:
-        if message.src == 1 or message.dest != 1:
-            return                                   # our own echo, or not for us
-
-        # -- quick ACK of our arrival -----------------------------------
-        if message.ack == 1:
-            if self.state == MissionState.WAITING_ACK and message.uid == self.uid:
-                self.node.get_logger().info(f'[SERVER<-] ack uid={message.uid}')
-                self.state = MissionState.WAITING_ASSIGNMENT
-                self.t_wait = now
-                self.hold_position = True            # stay inside the zone
-            return
-
-        # -- a payload: either the next target, or a verdict -------------
-        text = (message.msg or '').strip().upper()
-        if not text:
-            return
-        # The server's uid is its OWN counter - echo exactly what arrived.
-        self._send_ack(message.uid)
-        self.node.get_logger().info(f'[SERVER<-] uid={message.uid} msg={text!r}')
-
-        if text == 'INVALID':
-            self._on_invalid(now)
-            return
-        if text == 'OK':
-            if self.phase == MissionPhase.PARK:
-                self.node.get_logger().info('[MISSION] parking confirmed - run complete')
-                self.state = MissionState.COMPLETE
-                self.phase = MissionPhase.DONE
-                self.hold_position = True
-            return
-        if text == 'PARK':
-            self.node.get_logger().info('[MISSION] all deliveries done - heading to parking')
-            self.phase = MissionPhase.PARK
-            self.state = MissionState.SEEKING
-            self.hold_position = False
-            return
-
-        if text in HOSPITAL_LETTERS:
-            self.target_letter = text
-            self.phase = MissionPhase.HOSPITAL
-            self.state = MissionState.SEEKING
-            self.hold_position = False
-            self.node.get_logger().info(
-                f'[MISSION] deliver to {text} ({LETTER_TO_BUILDING[text]})')
-        elif text in PATIENT_LETTERS:
-            self.delivered += 1
-            self.target_letter = text
-            self.phase = MissionPhase.PATIENT
-            self.state = MissionState.SEEKING
-            self.hold_position = False
-            self.node.get_logger().info(
-                f'[MISSION] delivery {self.delivered} done; next patient {text} '
-                f'({LETTER_TO_BUILDING[text]})')
-        else:
-            self.node.get_logger().warn(f'[MISSION] unknown server payload {text!r}')
-
-    def _on_invalid(self, now) -> None:
-        """Server rejected us - wrong text, or we were outside the zone."""
-        if self.invalid_retry_used:
+        if not self.wants_building(building):
             self.node.get_logger().warn(
-                '[MISSION] INVALID again - abandoning this attempt, driving on')
-            self.state = MissionState.SEEKING
-            self.hold_position = False
+                f"[ZONE] stopped at {building} but hunting a different target — not transmitting.")
             return
-        self.invalid_retry_used = True
-        self.node.get_logger().warn(
-            '[MISSION] INVALID - creeping forward and retrying once')
-        self.state = MissionState.INVALID_CREEP
-        self.t_creep = now
-        self.hold_position = False        # let the rover inch ahead
-
-    # ------------------------------------------------------------------
-    # Timeouts
-    # ------------------------------------------------------------------
-
-    def tick(self, now) -> None:
-        p = lambda n: float(self.node.get_parameter(n).value)
-
-        if self.state == MissionState.INVALID_CREEP:
-            if (now - self.t_creep).nanoseconds / 1e9 >= p('mission_creep_sec'):
-                self.attempt = 1          # retry with the other payload format
-                self._send_arrival(self.target_building(), now)
+        qr_text = self.confirmed_arrival
+        expected = BUILDING_TO_LETTER.get(building.upper())
+        if qr_text is None or expected is None or qr_text.lower() != expected.lower():
+            self.node.get_logger().warn(
+                f"[ZONE] holding at {building} without a confirmed QR ('{qr_text}') — not transmitting.")
             return
+        self.node.get_logger().info(
+            f"Zone stop holding at {building}. Contacting server with '{qr_text}'.")
+        self.confirmed_arrival = None
+        self.hold_position = True
+        self.send_server_update(qr_text)
+        self.state = MissionState.WAITING_ACK
+        self.last_arrival_msg_time = now
+        self.server_retry_count = 0
 
-        if self.state == MissionState.WAITING_ACK:
-            if (now - self.t_sent).nanoseconds / 1e9 > p('mission_ack_timeout_sec'):
-                self.retries += 1
-                if self.retries > int(p('mission_max_retries')):
+    def process_timer(self, now: rclpy.time.Time) -> None:
+        """Called by the main drive loop to handle timeouts."""
+        if self.state == MissionState.WAITING_ASSIGNMENT:
+            # Escape hatch: if the server never sends an assignment, resume after timeout.
+            if self.last_assignment_wait_time is not None:
+                elapsed = (now - self.last_assignment_wait_time).nanoseconds / 1e9
+                if elapsed > self.waiting_assignment_timeout_sec:
+                    self.node.get_logger().warn(
+                        f"No server assignment received after {elapsed:.1f}s. Resuming movement.")
+                    self.hold_position = False
+                    self.last_assignment_wait_time = None
+                    self.state = MissionState.SEEKING
+
+        elif self.state == MissionState.WAITING_ACK:
+            if (now - self.last_arrival_msg_time).nanoseconds / 1e9 > self.ack_timeout_sec:
+                self.server_retry_count += 1
+                if self.server_retry_count > self.MAX_RETRIES:
                     self.node.get_logger().error(
-                        '[MISSION] server never acked - resuming the route')
+                        "Max server retries exceeded. Unblocking rover and waiting for assignment.")
+                    self.server_retry_count = 0
+                    self.hold_position = False          # ← unfreeze so rover keeps moving
+                    self.state = MissionState.WAITING_ASSIGNMENT
+                    self.last_assignment_wait_time = now
+                else:
+                    self.node.get_logger().info(
+                        f"ACK timeout. Resending '{self.last_sent_msg}'... (Retry {self.server_retry_count})")
+                    self.send_server_update(self.last_sent_msg)
+                    self.last_arrival_msg_time = now
+
+    def send_server_update(self, text_msg: str) -> None:
+        self.last_sent_msg = text_msg
+        srv = ServerCommunication()
+        srv.src  = 1
+        srv.dest = 2
+        srv.uid  = self.msg_uid
+        srv.ack  = 0
+        srv.msg  = text_msg
+        self.node.publisher_server.publish(srv)
+        self.node.get_logger().debug(
+            f"[SERVER→] uid={self.msg_uid} ack=0 msg='{text_msg}'")
+
+    def send_ack(self, uid: int) -> None:
+        srv = ServerCommunication()
+        srv.src  = 1
+        srv.dest = 2
+        srv.uid  = uid
+        srv.ack  = 1
+        srv.msg  = ""
+        self.node.publisher_server.publish(srv)
+        self.node.get_logger().debug(f"[SERVER→] uid={uid} ack=1 (ACK)")
+
+    def on_qr_detected(self, raw_data: str, now: rclpy.time.Time) -> None:
+        """Handle incoming QR code strings.
+
+        Handles three cases based on mission_phase:
+          PATIENT  - Hunting a patient building. On confirmed match: stop immediately,
+                     send the patient letter to the server, transition to WAITING_ACK.
+          HOSPITAL - Delivering to an assigned hospital. On confirmed match: verify it
+                     equals current_hospital_target, stop, send hospital letter, WAITING_ACK.
+          PARK     - In EXIT state. On PARKING QR: send "PARKED" message, WAITING_ACK.
+        """
+        self.node.get_logger().info(f"[QR_DEBUG] Received raw QR data: {raw_data}")
+
+        # Only act in SEEKING or EXIT states; ignore while waiting for server.
+        if self.state not in (MissionState.SEEKING, MissionState.EXIT):
+            return
+
+        m = LOC_RE.search(raw_data)
+        qr_text = BUILDING_TO_LETTER.get(m.group(1).upper()) if m else None
+
+        if qr_text is None:
+            self.node.get_logger().info(
+                f"[QR_DEBUG] Regex failed to match or mapping not found for: {raw_data}")
+            return
+
+        # Consecutive-frame debounce
+        if qr_text == self.last_qr:
+            self.qr_consecutive_count += 1
+        else:
+            self.last_qr = qr_text
+            self.qr_consecutive_count = 1
+
+        if self.qr_consecutive_count < self.qr_thresh:
+            return  # not yet stable
+
+        # -------- PARKING QR (EXIT state, PARK phase) --------
+        if self.state == MissionState.EXIT and self.mission_phase == MissionPhase.PARK:
+            if qr_text == "park":
+                self.node.get_logger().info(
+                    "Parking QR confirmed. Stopping and notifying server.")
+                self.hold_position = True
+                self.send_server_update("PARKED")
+                self.state = MissionState.WAITING_ACK
+                self.last_arrival_msg_time = now
+                self.server_retry_count = 0
+                self.qr_consecutive_count = 0
+            else:
+                self.node.get_logger().info(
+                    f"[QR_DEBUG] EXIT/PARK phase: scanned '{qr_text}' — ignoring.")
+            return
+
+        if self.state == MissionState.EXIT:
+            return  # In EXIT state but not PARK phase — ignore all QR scans.
+
+        # -------- PATIENT QR (SEEKING, PATIENT phase) --------
+        if self.mission_phase == MissionPhase.PATIENT:
+            if qr_text.lower() not in {'a', 'b', 'c'}:
+                self.node.get_logger().info(
+                    f"[QR_DEBUG] PATIENT phase: '{qr_text}' is not a patient QR. Ignoring.")
+                return
+            if qr_text.lower() != self.current_patient_target.lower():
+                self.node.get_logger().info(
+                    f"[QR_DEBUG] Ignored patient '{qr_text}': expected '{self.current_patient_target}'")
+                return
+            if qr_text.lower() in {t.lower() for t in self.used_targets}:
+                self.node.get_logger().info(
+                    f"[QR_DEBUG] Ignored '{qr_text}': already visited")
+                return
+
+            # Confirmed patient QR — the zone stop owns the halt.  Record the
+            # arrival; on_zone_reached transmits once the rover is holding
+            # centred on the building.
+            self.node.get_logger().info(
+                f"Patient QR '{qr_text}' confirmed. Waiting for zone stop to hold.")
+            self.confirmed_arrival = qr_text          # patient letter e.g. "a"
+            self.qr_consecutive_count = 0
+            return
+
+        # -------- HOSPITAL QR (SEEKING, HOSPITAL phase) --------
+        if self.mission_phase == MissionPhase.HOSPITAL:
+            if qr_text.lower() not in {'x', 'y', 'z'}:
+                self.node.get_logger().info(
+                    f"[QR_DEBUG] HOSPITAL phase: '{qr_text}' is not a hospital QR. Ignoring.")
+                return
+            if self.current_hospital_target is None:
+                self.node.get_logger().warn(
+                    "[QR_DEBUG] Hospital QR scanned but current_hospital_target is None — ignoring.")
+                return
+            if qr_text.lower() != self.current_hospital_target.lower():
+                self.node.get_logger().warn(
+                    f"[QR_DEBUG] WRONG HOSPITAL: scanned '{qr_text}', assigned is "
+                    f"'{self.current_hospital_target}'. NOT sending to server.")
+                return
+
+            # Confirmed hospital QR matches the assignment — the zone stop owns
+            # the halt.  Record the arrival; on_zone_reached transmits once the
+            # rover is holding centred on the building.
+            self.node.get_logger().info(
+                f"Hospital QR '{qr_text}' confirmed (matches assignment). "
+                "Waiting for zone stop to hold.")
+            self.confirmed_arrival = qr_text          # hospital letter e.g. "x"
+            self.qr_consecutive_count = 0
+
+
+    def on_server_communication(self, message: ServerCommunication) -> None:
+        """Handle incoming server messages."""
+        # Filter out our own echoed messages (we pub/sub the same topic)
+        if message.src == 1:
+            return
+        if message.dest != 1:
+            return
+        self.node.get_logger().debug(
+            f"[SERVER<-] uid={message.uid} ack={message.ack} msg='{message.msg}'")
+
+        # -- Server quick-ACK of our patient/hospital/park message --
+        # Accept in WAITING_ACK or WAITING_ASSIGNMENT (handles max-retry fallthrough).
+        if self.state in (MissionState.WAITING_ACK, MissionState.WAITING_ASSIGNMENT):
+            if message.ack == 1 and message.msg == "":
+                if self.state == MissionState.WAITING_ACK:
+                    # Normal path: uid must match what we sent
+                    if message.uid != self.msg_uid:
+                        return
+                location_label = (
+                    self.current_hospital_target
+                    if self.mission_phase == MissionPhase.HOSPITAL
+                    else self.current_patient_target
+                )
+                self.node.get_logger().info(
+                    f"Server ACKed arrival at '{location_label}' (uid={message.uid}). "
+                    "Holding position, waiting for assignment...")
+                if self.mission_phase == MissionPhase.PATIENT:
+                    # Record patient as visited after server ACKs receipt
+                    self.used_targets.add(self.current_patient_target)
+                self.hold_position = True          # stay inside the zone
+                self.state = MissionState.WAITING_ASSIGNMENT
+                self.last_assignment_wait_time = self.node.get_clock().now()
+                return
+
+        # -- Server assignment message --
+        if self.state in (MissionState.WAITING_ASSIGNMENT, MissionState.EXIT):
+            if message.ack == 0 and message.msg != "":
+                self.send_ack(message.uid)
+
+                if self.state == MissionState.EXIT:
+                    if message.msg in ("OK", "INVALID"):
+                        self.node.get_logger().info(
+                            f"Parking validation from server: {message.msg}")
+                        if message.msg == "OK":
+                            self.hold_position = True  # mission fully complete
+                    else:
+                        self.node.get_logger().warn(
+                            f"Unexpected server msg in EXIT state: '{message.msg}'")
+                    return
+
+                new_assignment = message.msg.strip().lower()
+                self.node.get_logger().info(f"Server assigned: '{new_assignment}'")
+
+                self.msg_uid = (self.msg_uid % 255) + 1  # wrap 1-255
+                self.qr_consecutive_count = 0
+                self.confirmed_arrival = None       # stale arrival must not carry into the next leg
+                self.last_sign_arrow = None
+                self.last_assignment_wait_time = None
+
+                if new_assignment == 'park':
+                    self.mission_phase = MissionPhase.PARK
+                    self.state = MissionState.EXIT
+                    self.hold_position = False
+                    self.node.get_logger().info(
+                        "All deliveries complete. Heading to parking zone.")
+
+                elif new_assignment in {'x', 'y', 'z'}:
+                    # Hospital assignment — switch to HOSPITAL phase.
+                    self.current_hospital_target = new_assignment
+                    self.mission_phase = MissionPhase.HOSPITAL
                     self.state = MissionState.SEEKING
                     self.hold_position = False
-                    return
-                # No answer to the raw QR text -> try the letter form.
-                self.attempt = min(self.attempt + 1, 1)
-                self._send_arrival(self.target_building(), now)
+                    self.node.get_logger().info(
+                        f"Hospital target '{new_assignment}'. Heading there now.")
+
+                elif new_assignment in {'a', 'b', 'c'}:
+                    # Next patient assignment — switch to PATIENT phase.
+                    self.current_patient_target = new_assignment
+                    self.current_hospital_target = None
+                    self.mission_phase = MissionPhase.PATIENT
+                    self.state = MissionState.SEEKING
+                    self.hold_position = False
+                    self.node.get_logger().info(
+                        f"Next patient target '{new_assignment}'. Heading there now.")
+
+                else:
+                    self.node.get_logger().warn(
+                        f"Unknown server assignment '{new_assignment}'. Ignoring.")
+
+
+    def on_sign_board(self, raw_data: str) -> None:
+        """Handle sign board messages and publish turn intent."""
+        if self.state not in (MissionState.SEEKING, MissionState.EXIT):
             return
 
-        if self.state == MissionState.WAITING_ASSIGNMENT:
-            if (now - self.t_wait).nanoseconds / 1e9 > p('mission_assignment_timeout_sec'):
-                self.node.get_logger().warn(
-                    '[MISSION] no assignment arrived - resuming to avoid stalling')
-                self.state = MissionState.SEEKING
-                self.hold_position = False
+        if self.last_sign_arrow is not None:
+            return  # Locked on to the first valid direction for this leg
+
+        # Select the sign letter based on current mission phase.
+        if self.mission_phase == MissionPhase.PATIENT:
+            active_target = self.current_patient_target
+        elif self.mission_phase == MissionPhase.HOSPITAL:
+            active_target = self.current_hospital_target
+        else:
+            return  # PARK phase — no sign board needed
+
+        if not active_target:
+            return
+
+        sign_map = {}
+        for tok in raw_data.split():
+            parts = tok.split('=')
+            if len(parts) == 2:
+                sign_map[parts[0]] = parts[1]
+
+        code = sign_map.get(active_target.upper())
+        if code is None:
+            self.node.get_logger().debug(
+                f"[SIGN] No direction for '{active_target.upper()}' in: {raw_data}")
+            return
+        if code not in ARROW_MAP:
+            return
+
+        arrow = ARROW_MAP[code]
+        self.node.pending_turn_reset = False
+        self.node.publisher_turn_intent.publish(String(data=arrow))
+        self.last_sign_arrow = arrow
+        self.node.get_logger().info(
+            f"[SIGN] Locked '{arrow}' for target '{active_target.upper()}'")
 
 
 class LineFollower(Node):
@@ -702,34 +736,37 @@ class LineFollower(Node):
 
         # ---- ROS Parameters ----
         self.declare_parameter('wheelbase',        0.225)
-        self.declare_parameter('max_steer_angle',  0.5)
-        self.declare_parameter('max_steer_rate',   8.0)
-        # stanley_k raised 0.15 -> 0.19 to hold CTE authority constant at the higher
-        # speed: the CTE term is atan2(k_e*cte, k_soft + v), so the denominator goes
-        # 1.0+1.0 -> 1.0+1.5 and k_e must rise by the same 2.5/2.0 ratio.
-        self.declare_parameter('stanley_k',        0.19)  # Stanley CTE gain
-        self.declare_parameter('stanley_k_soft',   1.0)   # Softening constant (m/s)
-        self.declare_parameter('stanley_k_ff',     0.0)   # Curvature feed-forward gain
-        self.declare_parameter('stanley_kd_yaw',   0.0)   # Yaw-rate damping gain (0 = disabled)
-        self.declare_parameter('min_speed',        0.5)
-        self.declare_parameter('max_speed',        1.50)  # m/s — see SPEED_MAX note
-        self.declare_parameter('a_lat_max',        2.5)   # Cornering lateral-accel budget (m/s^2)
+        self.declare_parameter('max_steer_angle',  0.50)
+        self.declare_parameter('max_steer_rate',   6.00)
+        self.declare_parameter('stanley_k',        0.25)
+        self.declare_parameter('stanley_k_soft',   0.80)
+        self.declare_parameter('stanley_k_ff',     0.00)
+        self.declare_parameter('stanley_kd_yaw',   0.20)
+        self.declare_parameter('min_speed',        0.60)
+        self.declare_parameter('max_speed',        1.70)
         self.declare_parameter('lookahead_min',    0.15)
-        # lookahead = lookahead_min + lookahead_gain * speed.  Gain raised 0.20 -> 0.25
-        # so preview TIME stays at the original ~0.35 s rather than shrinking to
-        # 0.30 s at 1.5 m/s.  Capped in practice by the path end at SAMPLE_D[-1].
-        self.declare_parameter('lookahead_gain',   0.25)
-        self.declare_parameter('ema_alpha',        1.00)  # Trajectory EMA (1.0 = passthrough; edge_vectors already applies EMA)
-        self.declare_parameter('timeout_ms',       150)   # 0.225 m of blind travel at 1.5 m/s (200 ms would be 0.30 m)
-        # Boundary protection: CTE (m) at which speed reduction starts / reaches zero
-        self.declare_parameter('cte_brake_start',  0.12)  # ~10% of half-lane
-        self.declare_parameter('cte_brake_full',   0.30)  # 50% of half-lane -> full stop
-        # Remove the geometric (curvature-induced) component of the measured CTE.
-        # The trajectory starts ~0.6 m ahead of the axle, so a perfectly centred
-        # rover on a curve still reports kappa*x0^2/2 of offset — 0.18 m at kappa=1,
-        # already past cte_brake_start, which would pin speed at min_speed on every
-        # corner.  Set False to restore the raw measurement.
-        self.declare_parameter('cte_curvature_compensation', True)
+        self.declare_parameter('lookahead_gain',   0.20)
+        self.declare_parameter('ema_alpha',        1.00)
+        self.declare_parameter('timeout_ms',       200)
+        self.declare_parameter('cte_brake_start',  0.12)
+        self.declare_parameter('cte_brake_full',   0.30)
+        
+        self.declare_parameter('curve_speed_k_breakpoints', [0.0, 0.3, 1.0, 2.0, 4.0])
+        self.declare_parameter('curve_speed_v_fractions', [1.0, 0.6, 0.4, 0.3, 0.15])
+        self.declare_parameter('qr_thresh', 1)
+        self.declare_parameter('ack_timeout_sec', 2.0)
+        self.declare_parameter('waiting_assignment_timeout_sec', 15.0)
+
+        # ---- APF Parameters ----
+        self.declare_parameter('apf_k_rep',           0.50)
+        self.declare_parameter('apf_d_max',           1.20)
+        self.declare_parameter('apf_d_max_intersect', 0.40)
+        self.declare_parameter('apf_angle_min_deg',  -120.0)
+        self.declare_parameter('apf_angle_max_deg',   120.0)
+        self.declare_parameter('apf_steer_weight',    0.0)
+        self.declare_parameter('apf_speed_penalty',   0.10)
+        self.declare_parameter('apf_rep_threshold',   0.50)
+        self.declare_parameter('apf_min_dist',        0.05)
 
         # ---- Zone-stop Parameters ----
         # Stopping beside a building must survive a map that changes, so nothing
@@ -738,7 +775,7 @@ class LineFollower(Node):
         # The QR supplies identity and side only.  Distance comes from the LIDAR,
         # judged against the road edge that edge_vectors measures live.
         self.declare_parameter('zone_stop_enable',    True)
-        self.declare_parameter('zone_creep_speed',    0.55)  # m/s once a building is identified
+        self.declare_parameter('zone_creep_speed',    1.0)  # m/s once a building is identified
         self.declare_parameter('zone_width_tol',      0.05)  # m tolerance on "lidar range == road width"
         # The sector must be wide enough to see the WHOLE building face at road
         # width, or the centring test below saturates on long buildings.  With
@@ -774,23 +811,6 @@ class LineFollower(Node):
         # lidar trigger rather than driving past.
         self.declare_parameter('zone_hospital_lidar_fallback_sec', 7.0)
 
-        # ---- Mission Parameters ----
-        self.declare_parameter('mission_enable', True)
-        self.declare_parameter('mission_ack_timeout_sec', 2.0)
-        self.declare_parameter('mission_assignment_timeout_sec', 20.0)
-        self.declare_parameter('mission_max_retries', 5)
-        self.declare_parameter('mission_creep_sec', 1.5)  # forward nudge after an INVALID
-
-        # ---- APF Parameters ----
-        self.declare_parameter('apf_k_rep',           0.50)   # Repulsive gain
-        self.declare_parameter('apf_d_max',           1.20)   # Influence radius (m) — wider = react earlier
-        self.declare_parameter('apf_d_max_intersect', 0.40)   # Reduced radius at gantries (m)
-        self.declare_parameter('apf_angle_min_deg',  -120.0)  # Ignore rear-left rays (deg)
-        self.declare_parameter('apf_angle_max_deg',   120.0)  # Ignore rear-right rays (deg)
-        self.declare_parameter('apf_steer_weight',    0.0)   # Blend weight [0=Stanley-only, 1=APF-dominant]
-        self.declare_parameter('apf_speed_penalty',   0.10)   # Max fractional speed reduction from APF — keep very low
-        self.declare_parameter('apf_rep_threshold',   0.50)   # rep_magnitude above which adaptive lookahead kicks in
-
         # ---- Subscriptions ----
         self.subscription_vectors = self.create_subscription(
             BezierTrajectory, '/bezier_trajectory',
@@ -810,21 +830,21 @@ class LineFollower(Node):
         self.subscription_qr = self.create_subscription(
             String, '/qr_detection',
             self.qr_detection_callback, QOS_PROFILE_DEFAULT)
+        self.subscription_signs = self.create_subscription(
+            String, '/sign_board_detection',
+            self.sign_board_callback, QOS_LATCHED)
+        self.subscription_intersection = self.create_subscription(
+            Bool, '/intersection_detected',
+            self.intersection_callback, QOS_PROFILE_DEFAULT)
         self.subscription_qr_geom = self.create_subscription(
             String, '/qr_geometry',
             self.qr_geometry_callback, QOS_PROFILE_DEFAULT)
-        self.subscription_signs = self.create_subscription(
-            String, '/sign_board_detection',
-            self.sign_board_callback, QOS_PROFILE_DEFAULT)
         self.subscription_lane_edges = self.create_subscription(
             String, '/lane_edges',
             self.lane_edges_callback, QOS_PROFILE_DEFAULT)
         self.subscription_shadow = self.create_subscription(
             Float32, '/shadow_distance',
             self.shadow_callback, QOS_PROFILE_DEFAULT)
-        self.subscription_intersection = self.create_subscription(
-            Bool, '/intersection_detected',
-            self.intersection_callback, QOS_PROFILE_DEFAULT)
 
         # ---- Publishers ----
         self.publisher_joy    = self.create_publisher(
@@ -832,33 +852,21 @@ class LineFollower(Node):
         self.publisher_server = self.create_publisher(
             ServerCommunication, '/ServerCommunication', QOS_PROFILE_DEFAULT)
         self.publisher_turn_intent = self.create_publisher(
-            String, '/turn_intent', QOS_PROFILE_DEFAULT)
+            String, '/turn_intent', QOS_LATCHED)
         self.publisher_zone = self.create_publisher(
             String, '/zone_status', QOS_PROFILE_DEFAULT)
 
         # Debug publishers
-        self.pub_lookahead  = self.create_publisher(
-            PointStamped, '/debug/lookahead_point',  QOS_PROFILE_DEFAULT)
-        self.pub_curvature  = self.create_publisher(
-            Float32,       '/debug/curvature',        QOS_PROFILE_DEFAULT)
-        self.pub_speed      = self.create_publisher(
-            Float32,       '/debug/speed',            QOS_PROFILE_DEFAULT)
-        self.pub_cte        = self.create_publisher(
-            Float32,       '/debug/cte',              QOS_PROFILE_DEFAULT)
-        self.pub_heading    = self.create_publisher(
-            Float32,       '/debug/heading',          QOS_PROFILE_DEFAULT)
-        self.pub_turn       = self.create_publisher(
-            Float32,       '/debug/target_turn',      QOS_PROFILE_DEFAULT)
-
-        # APF debug publishers
-        self.pub_apf_rep_fx     = self.create_publisher(
-            Float32, '/debug/apf_rep_fx',     QOS_PROFILE_DEFAULT)
-        self.pub_apf_rep_fy     = self.create_publisher(
-            Float32, '/debug/apf_rep_fy',     QOS_PROFILE_DEFAULT)
-        self.pub_apf_repulsion  = self.create_publisher(
-            Float32, '/debug/apf_repulsion',  QOS_PROFILE_DEFAULT)
-        self.pub_apf_correction = self.create_publisher(
-            Float32, '/debug/apf_correction', QOS_PROFILE_DEFAULT)
+        self.pub_lookahead  = self.create_publisher(PointStamped, '/debug/lookahead_point',  QOS_PROFILE_DEFAULT)
+        self.pub_curvature  = self.create_publisher(Float32, '/debug/curvature', QOS_PROFILE_DEFAULT)
+        self.pub_speed      = self.create_publisher(Float32, '/debug/speed', QOS_PROFILE_DEFAULT)
+        self.pub_cte        = self.create_publisher(Float32, '/debug/cte', QOS_PROFILE_DEFAULT)
+        self.pub_heading    = self.create_publisher(Float32, '/debug/heading', QOS_PROFILE_DEFAULT)
+        self.pub_turn       = self.create_publisher(Float32, '/debug/target_turn', QOS_PROFILE_DEFAULT)
+        self.pub_apf_rep_fx     = self.create_publisher(Float32, '/debug/apf_rep_fx', QOS_PROFILE_DEFAULT)
+        self.pub_apf_rep_fy     = self.create_publisher(Float32, '/debug/apf_rep_fy', QOS_PROFILE_DEFAULT)
+        self.pub_apf_repulsion  = self.create_publisher(Float32, '/debug/apf_repulsion', QOS_PROFILE_DEFAULT)
+        self.pub_apf_correction = self.create_publisher(Float32, '/debug/apf_correction', QOS_PROFILE_DEFAULT)
 
         # ---- Controller objects ----
         self.traj_follower = TrajectoryFollower(
@@ -878,29 +886,45 @@ class LineFollower(Node):
             max_speed       =self.get_parameter('max_speed').value,
             cte_brake_start =self.get_parameter('cte_brake_start').value,
             cte_brake_full  =self.get_parameter('cte_brake_full').value,
-            a_lat_max       =self.get_parameter('a_lat_max').value)
+            curve_speed_k   =self.get_parameter('curve_speed_k_breakpoints').value,
+            curve_speed_v   =self.get_parameter('curve_speed_v_fractions').value)
 
         self.apf = APFController(
             k_rep           =self.get_parameter('apf_k_rep').value,
             d_max           =self.get_parameter('apf_d_max').value,
             d_max_intersect =self.get_parameter('apf_d_max_intersect').value,
             angle_min_deg   =self.get_parameter('apf_angle_min_deg').value,
-            angle_max_deg   =self.get_parameter('apf_angle_max_deg').value)
+            angle_max_deg   =self.get_parameter('apf_angle_max_deg').value,
+            min_dist        =self.get_parameter('apf_min_dist').value)
+
+        self.mission_manager = MissionManager(self)
 
         # ---- State ----
         self.target_speed    = 0.0
         self.target_turn     = 0.0
         self.lane_confidence = 1.0
-        self.omega_meas      = 0.0   # measured yaw rate (rad/s) from odometry
-        self.at_intersection = False  # bypasses CTE brake when True
-        self.last_traj_time  = self.get_clock().now()
+        self.omega_meas      = 0.0
+        self.at_intersection = False
+        self.was_in_intersection = False
+        self.pending_turn_reset = False
+        self.intersection_exit_time = self.get_clock().now()
+        
+        now = self.get_clock().now()
+        self.last_traj_time  = now
+        self.last_scan_time  = now
+        self.last_conf_time  = now
+        self.last_odom_time  = now
+        self.last_intersection_time = now
 
-        # APF state — updated by lidar_callback, consumed by bezier_trajectory_callback
         self.latest_scan        = None
         self.apf_rep_fx         = 0.0
         self.apf_rep_fy         = 0.0
         self.apf_rep_magnitude  = 0.0
         self.apf_raw_correction = 0.0
+        self._drive_log_counter = 0
+
+        self.current_x          = 0.0
+        self.current_y          = 0.0
 
         # ---- Zone-stop state ----
         self.zone_state    = 'IDLE'    # IDLE -> APPROACH -> HOLD -> IDLE
@@ -916,23 +940,8 @@ class LineFollower(Node):
         self.lane_width_m  = None      # measured road width - the lidar stop reference
         self.shadow_distance = None    # m to a shadow band across the road, None if none
 
-        # ---- Mission ----
-        self.mission = MissionManager(self)
-
-        # ---- Stuck-recovery state ----
-        # Triggered when the rover stops unintentionally (speed <= 0) for more
-        # than STUCK_TIMEOUT_SEC seconds: reverse, then turn-and-drive forward.
-        self.STUCK_TIMEOUT_SEC  = 5.0   # seconds before recovery kicks in
-        self.REVERSE_DURATION   = 1.0   # seconds to reverse
-        self.TURN_DURATION      = 1.0   # seconds to turn-and-drive forward
-        self._stuck_since       = None  # when the rover first stopped
-        self._recovery_phase    = 0     # 0=normal, 1=reversing, 2=turning-forward
-        self._recovery_start    = None
-        self._recovery_turn_dir = 1.0   # +1 = right, -1 = left (alternates each recovery)
-
-        # 50 Hz drive timer — at 1.5 m/s a 20 Hz loop only updates steering every
-        # 7.5 cm of travel; 50 Hz brings that down to ~3 cm.
-        self.control_timer = self.create_timer(0.02, self.publish_drive_commands)
+        # 20 Hz drive timer
+        self.control_timer = self.create_timer(0.05, self.publish_drive_commands)
         self.get_logger().info(
             f"LineFollower ready – wheelbase={self.get_parameter('wheelbase').value:.4f} m")
 
@@ -1005,8 +1014,7 @@ class LineFollower(Node):
                 return                              # already stopped here recently
             # Only arm for the building we are actually hunting.  Passing any
             # other one costs nothing and time is scored, so we drive straight by.
-            if self.get_parameter('mission_enable').value and \
-                    not self.mission.wants_building(name):
+            if not self.mission_manager.wants_building(name):
                 return
             self.zone_state = 'APPROACH'
             self.zone_target = name
@@ -1108,7 +1116,7 @@ class LineFollower(Node):
         if self.zone_state == 'HOLD':
             # The mission holds us in place while it talks to the server; the
             # rules penalise leaving a zone before the assignment arrives.
-            if self.get_parameter('mission_enable').value and self.mission.hold_position:
+            if self.mission_manager.hold_position:
                 return True
             if (now - self.zone_hold_t0).nanoseconds / 1e9 >= \
                     float(self.get_parameter('zone_hold_sec').value):
@@ -1220,91 +1228,48 @@ class LineFollower(Node):
                 data=f'{self.zone_target}|stopped|{reason}'))
             # Hand over to the mission: it verifies this is the right building
             # before anything is transmitted.
-            if self.get_parameter('mission_enable').value:
-                self.mission.on_zone_reached(self.zone_target, now)
+            self.mission_manager.on_zone_reached(self.zone_target, now)
         return True
 
-    # ------------------------------------------------------------------
-    # Timer callback
-    # ------------------------------------------------------------------
+    def _check_watchdogs(self, now: rclpy.time.Time) -> None:
+        """Check for stale inputs and apply safe fallbacks."""
+        timeout_sec = self.get_parameter('timeout_ms').value / 1000.0
+        
+        if (now - self.last_scan_time).nanoseconds / 1e9 > timeout_sec:
+            self.apf_rep_fx = 0.0
+            self.apf_rep_fy = 0.0
+            self.apf_rep_magnitude = 0.0
+            self.apf_raw_correction = 0.0
+            
+        if (now - self.last_conf_time).nanoseconds / 1e9 > timeout_sec:
+            self.lane_confidence = 0.0
+            
+        if (now - self.last_odom_time).nanoseconds / 1e9 > timeout_sec:
+            self.omega_meas = 0.0
+            
+        if (now - self.last_intersection_time).nanoseconds / 1e9 > timeout_sec:
+            self.at_intersection = False
 
-    def _run_stuck_recovery(self, now):
-        """
-        Stuck-recovery state machine.
-
-        Phases:
-          0 – normal operation (not stuck).
-          1 – reversing for REVERSE_DURATION seconds.
-          2 – turning + driving forward for TURN_DURATION seconds.
-
-        Returns True if a recovery override is active (caller should skip
-        normal speed/turn computation and publish the recovery commands instead).
-        """
-        # ---------- Phase 0: watch for the rover becoming stuck ----------
-        if self._recovery_phase == 0:
-            if self.target_speed <= 0.0:
-                # Rover is stopped unintentionally — start/keep the stuck timer.
-                if self._stuck_since is None:
-                    self._stuck_since = now
-                else:
-                    stopped_for = (now - self._stuck_since).nanoseconds / 1e9
-                    if stopped_for >= self.STUCK_TIMEOUT_SEC:
-                        self.get_logger().warn(
-                            f"[RECOVERY] Rover stuck for {stopped_for:.1f}s — "
-                            "starting recovery (reverse then turn).")
-                        self._recovery_phase = 1
-                        self._recovery_start = now
-                        self._stuck_since = None
-                        # Alternate turn direction each recovery attempt.
-                        self._recovery_turn_dir *= -1.0
-            else:
-                # Moving normally — reset stuck timer.
-                self._stuck_since = None
-            return False  # no override; normal commands apply
-
-        # ---------- Phase 1: reverse ----------
-        if self._recovery_phase == 1:
-            elapsed = (now - self._recovery_start).nanoseconds / 1e9
-            if elapsed < self.REVERSE_DURATION:
-                self.target_speed = -0.3   # reverse at 30% speed
-                self.target_turn  =  0.0   # straight back
-                return True
-            else:
-                # Transition to phase 2 (turn + forward).
-                self.get_logger().info(
-                    f"[RECOVERY] Reverse done — turning "
-                    f"{'right' if self._recovery_turn_dir > 0 else 'left'} and moving forward.")
-                self._recovery_phase = 2
-                self._recovery_start = now
-
-        # ---------- Phase 2: turn and drive forward ----------
-        if self._recovery_phase == 2:
-            elapsed = (now - self._recovery_start).nanoseconds / 1e9
-            if elapsed < self.TURN_DURATION:
-                self.target_speed =  0.4                      # gentle forward speed
-                self.target_turn  =  self._recovery_turn_dir  # full turn in chosen direction
-                return True
-            else:
-                self.get_logger().info("[RECOVERY] Recovery complete — resuming normal driving.")
-                self._recovery_phase = 0
-                self._recovery_start = None
-                # Reset Stanley's prev_turn so it doesn't snap from recovery angle.
-                self.stanley.prev_turn = self.target_turn
-
-        return False
-
-    def publish_drive_commands(self):
+    def publish_drive_commands(self) -> None:
         now = self.get_clock().now()
+        
+        if self.pending_turn_reset:
+            now_sec = now.nanoseconds / 1e9
+            exit_sec = self.intersection_exit_time.nanoseconds / 1e9
+            if (now_sec - exit_sec) >= 3.0:
+                self.get_logger().info("Turn completed (3.0s after intersection exit) — clearing turn intent to 'straight' and resetting sign lock.")
+                self.publisher_turn_intent.publish(String(data='straight'))
+                self.mission_manager.last_sign_arrow = None
+                self.pending_turn_reset = False
+
+        self._check_watchdogs(now)
+        self.mission_manager.process_timer(now)
+
         timeout_sec = self.get_parameter('timeout_ms').value / 1000.0
         dt = (now - self.last_traj_time).nanoseconds / 1e9
-
         if dt > timeout_sec:
             self.target_speed = 0.0
             self.target_turn  = 0.0
-
-        # Mission timeouts (server ack / assignment / INVALID creep).
-        if self.get_parameter('mission_enable').value:
-            self.mission.tick(now)
 
         # Zone stop owns the throttle while approaching or holding at a building.
         zone_active = self._update_zone_stop(now)
@@ -1317,31 +1282,32 @@ class LineFollower(Node):
                     self.target_speed,
                     float(self.get_parameter('zone_creep_speed').value))
 
-        # The mission can also hold us outside a zone HOLD (e.g. run complete).
-        if self.get_parameter('mission_enable').value and self.mission.hold_position:
+        # Override speed/turn based on mission state — these take priority over trajectory.
+        if self.mission_manager.hold_position:
             self.target_speed = 0.0
             self.target_turn  = 0.0
 
-        # Run stuck-recovery — if active it overrides target_speed/target_turn.
-        # Never while the zone stop is holding on purpose, or it would drive off.
-        if not zone_active and not self.mission.hold_position:
-            self._run_stuck_recovery(now)
+        self._drive_log_counter += 1
+        if self._drive_log_counter >= 20:
+            self._drive_log_counter = 0
+            self.get_logger().info(
+                f"[DRIVE] state={self.mission_manager.state.name}, "
+                f"hold={self.mission_manager.hold_position}, "
+                f"speed={self.target_speed:.2f}, turn={self.target_turn:.2f}, "
+                f"front_dist={self.mission_manager.front_distance:.2f}")
 
         msg = Joy()
         msg.buttons = [1, 0, 0, 0, 0, 0, 0, 1]
         msg.axes    = [0.0, float(self.target_speed), 0.0, float(self.target_turn)]
         self.publisher_joy.publish(msg)
 
-    # ------------------------------------------------------------------
-    # Trajectory callback
-    # ------------------------------------------------------------------
-
-    def bezier_trajectory_callback(self, message):
+    def bezier_trajectory_callback(self, message: BezierTrajectory) -> None:
         if not message.curves:
             return
 
         # Do not update speed/turn while the mission manager owns the motion.
-        if self.mission.hold_position:
+        mm = self.mission_manager
+        if mm.hold_position:
             # Still update the trajectory so lookahead is fresh when we resume.
             curve = message.curves[0]
             if len(curve.x) >= 3 and len(curve.y) >= 3:
@@ -1351,11 +1317,14 @@ class LineFollower(Node):
                     (curve.x[2], curve.y[2]))
             self.last_traj_time = self.get_clock().now()
             return
+            
+        if len(message.curves) > 1:
+            self.get_logger().debug("Received multiple curves; only curve 0 is used for trajectory following.")
 
         now = self.get_clock().now()
         dt = (now - self.last_traj_time).nanoseconds / 1e9
-        if dt <= 0.0 or dt > 1.0:
-            dt = 0.1  # nominal 10Hz fallback
+        # Clamp dt to avoid massive steering jumps
+        dt = max(0.01, min(dt, 0.2))
         self.last_traj_time = now
 
         curve = message.curves[0]
@@ -1366,90 +1335,56 @@ class LineFollower(Node):
         c1 = (curve.x[1], curve.y[1])
         c2 = (curve.x[2], curve.y[2])
 
-        # 1. Update + re-sample (path cached inside TrajectoryFollower)
         self.traj_follower.update_trajectory(c0, c1, c2)
 
-        # 2. Near-point CTE and heading (Stanley inputs)
-        # Option A (Refined): Linear backward projection to the rover's axle (x = 0).
-        # Quadratic extrapolation outside the Bezier's domain [0, 1] is mathematically volatile
-        # and was likely yielding huge CTEs that triggered the safety brake.
-        # This linear projection uses the nearest point and its tangent to find the true offset at x=0.
         if len(curve.x) >= 1 and len(curve.y) >= 1 and len(curve.yaw) >= 1:
             x0 = curve.x[0]
             y0 = curve.y[0]
             yaw0 = curve.yaw[0]
             
-            # Project perpendicular distance from origin to the tangent line at (x0, y0)
-            # This avoids the singularity of tan(yaw0) when yaw0 is near 90 degrees
             cte = y0 * math.cos(yaw0) - x0 * math.sin(yaw0)
             heading = yaw0
-
-            # Subtract the curvature-induced (phantom) component.  On a road of
-            # curvature k, a rover exactly on the centreline still measures
-            # -k*x0^2/2 here, purely because the path is only known from x0 ahead:
-            #   y(x) = k*x^2/2, yaw = k*x0  ->  cte = k*x0^2/2 - x0*(k*x0) = -k*x0^2/2
-            # so add it back.  Without this the CTE brake fires on every corner and
-            # caps speed at min_speed, which is fatal to the higher max_speed.
-            if self.get_parameter('cte_curvature_compensation').value:
-                kappa_near = self.traj_follower.curvature_at_lookahead(0.0)
-                cte += 0.5 * kappa_near * x0 * x0
         else:
             cte = 0.0
             heading = 0.0
 
-        # 3. Fix lookahead ordering bug: rough first pass to get speed-correct lookahead.
-        #    Use last cycle's speed as a placeholder to get a rough kappa estimate,
-        #    compute the new target_speed, then re-run lookahead with the updated speed.
         lookahead_min  = self.get_parameter('lookahead_min').value
         lookahead_gain = self.get_parameter('lookahead_gain').value
 
-        # First pass: rough kappa using previous cycle's speed.
-        # Also sample a preview point 0.10 m further ahead to catch curvature
-        # that is approaching but hasn't reached the nominal lookahead yet.
-        # Using max(kappa_rough, kappa_preview) triggers speed reduction ~1 frame
-        # earlier — enough to start braking before the rover is already in the turn.
         rough_lookahead = lookahead_min + lookahead_gain * self.target_speed
         _, _, kappa_rough,   _ = self.traj_follower.get_lookahead(rough_lookahead)
         _, _, kappa_preview, _ = self.traj_follower.get_lookahead(rough_lookahead + 0.10)
+        
+        # Note: Taking the max of abs(curvature) over two lookaheads is intentionally conservative.
+        # It guarantees we brake early for tighter upcoming curves, even if the near point is straight.
         kappa_for_speed = kappa_rough if abs(kappa_rough) >= abs(kappa_preview) else kappa_preview
 
-        # 4. Curvature-based + confidence-gated + CTE-boundary-protected speed
-        # CTE brake is bypassed at intersections (large CTE expected while turning in)
         self.target_speed = self.speed_controller.compute_speed(
             kappa_for_speed, self.lane_confidence, cte=cte,
             at_intersection=self.at_intersection)
 
-        # Second pass: final lookahead with this cycle's commanded speed.
-        # Adaptive lookahead: shorten when APF detects a nearby obstacle so
-        # the rover prioritises immediate clearance over forward progress.
         apf_rep_threshold = self.get_parameter('apf_rep_threshold').value
         if self.apf_rep_magnitude > apf_rep_threshold:
-            lookahead_dist = lookahead_min          # tight horizon during avoidance
+            lookahead_dist = lookahead_min
         else:
             lookahead_dist = lookahead_min + lookahead_gain * self.target_speed
         lookahead_pt, _, kappa, _ = self.traj_follower.get_lookahead(lookahead_dist)
 
-        # 5. Stanley steering with k_soft, feed-forward, and yaw damping
         self.target_turn = self.stanley.compute_steering(
             heading, cte, self.target_speed, dt,
             kappa=kappa, omega_meas=self.omega_meas)
 
-        # 5.5. APF fusion — blend repulsive correction additively with Stanley turn.
-        #      Stanley handles lane-following; APF nudges the rover away from obstacles.
         apf_steer_weight  = self.get_parameter('apf_steer_weight').value
         apf_speed_penalty = self.get_parameter('apf_speed_penalty').value
         if self.apf_rep_magnitude > 1e-4:
             self.target_turn = max(TURN_MIN, min(TURN_MAX,
                 self.target_turn + apf_steer_weight * self.apf_raw_correction))
-            # Speed penalty: gentle ramp — never drops below min_speed so the rover
-            # keeps moving while steering around the obstacle.
             rep_frac = min(1.0, self.apf_rep_magnitude / max(apf_rep_threshold, 1e-4))
             speed_scale = max(0.0, 1.0 - apf_speed_penalty * rep_frac)
             self.target_speed = max(
                 self.speed_controller.min_speed,
                 self.target_speed * speed_scale)
 
-        # 6. Publish debug topics (use these to verify CTE sign convention)
         self.pub_curvature.publish(Float32(data=float(kappa)))
         self.pub_speed.publish(Float32(data=float(self.target_speed)))
         self.pub_cte.publish(Float32(data=float(cte)))
@@ -1463,36 +1398,37 @@ class LineFollower(Node):
         pt_msg.point.z      = 0.0
         self.pub_lookahead.publish(pt_msg)
 
-    # ------------------------------------------------------------------
-    # Confidence callback
-    # ------------------------------------------------------------------
-
-    def confidence_callback(self, message):
+    def confidence_callback(self, message: Float32) -> None:
         self.lane_confidence = float(message.data)
+        self.last_conf_time = self.get_clock().now()
 
-    def odom_callback(self, message):
-        """Extract measured yaw rate from odometry for Stanley yaw damping."""
+    def odom_callback(self, message: Odometry) -> None:
         self.omega_meas = float(message.twist.twist.angular.z)
+        self.current_x = float(message.pose.pose.position.x)
+        self.current_y = float(message.pose.pose.position.y)
+        self.last_odom_time = self.get_clock().now()
 
-    def intersection_callback(self, message):
-        """Track whether the rover is currently at a detected intersection.
-        When True the CTE brake is suspended — the rover is expected to be
-        far from the lane centreline while it navigates the junction."""
-        self.at_intersection = bool(message.data)
+    def intersection_callback(self, message: Bool) -> None:
+        is_inter = bool(message.data)
+        if self.was_in_intersection and not is_inter:
+            self.get_logger().info("Intersection exit detected — delaying turn intent reset by 3.0s to complete the turn.")
+            self.intersection_exit_time = self.get_clock().now()
+            self.pending_turn_reset = True
+        self.was_in_intersection = is_inter
+        self.at_intersection = is_inter
+        self.last_intersection_time = self.get_clock().now()
 
-    # ------------------------------------------------------------------
-    # Other callbacks (stubs for mission logic)
-    # ------------------------------------------------------------------
-
-    def lidar_callback(self, message):
-        """
-        Cache the latest LaserScan and pre-compute APF repulsion.
-
-        Results are stored on self.apf_* and consumed by the next
-        bezier_trajectory_callback invocation.  Publishing APF debug topics
-        here keeps them at LiDAR rate for real-time monitoring.
-        """
+    def lidar_callback(self, message: LaserScan) -> None:
         self.latest_scan = message
+        self.last_scan_time = self.get_clock().now()
+
+        ranges = np.array(message.ranges)
+        angles = message.angle_min + np.arange(len(ranges)) * message.angle_increment
+        front_mask = (np.abs(angles) <= 0.087) & np.isfinite(ranges) & (ranges > 0.05)
+        if np.any(front_mask):
+            self.mission_manager.front_distance = float(np.min(ranges[front_mask]))
+        else:
+            self.mission_manager.front_distance = float('inf')
 
         rep_fx, rep_fy, rep_magnitude = self.apf.compute_repulsion(
             message, at_intersection=self.at_intersection)
@@ -1501,53 +1437,28 @@ class LineFollower(Node):
         self.apf_rep_fy         = rep_fy
         self.apf_rep_magnitude  = rep_magnitude
 
-        # Pre-compute the normalised steering correction from the repulsion direction.
-        # Clamped to +-90 deg so a pure rearward push does not cause bizarre steering.
         if rep_magnitude > 1e-4:
             rep_angle = math.atan2(rep_fy, rep_fx)
             rep_angle = max(-PI / 2.0, min(PI / 2.0, rep_angle))
-            # rep_fy > 0  => obstacle on right  => push left  => positive turn
-            # rep_fy < 0  => obstacle on left   => push right => negative turn
             self.apf_raw_correction = max(
                 TURN_MIN, min(TURN_MAX,
                               rep_angle / self.stanley.max_steer_angle))
         else:
             self.apf_raw_correction = 0.0
 
-        # Publish APF debug topics at LiDAR rate
         self.pub_apf_rep_fx.publish(Float32(data=float(rep_fx)))
         self.pub_apf_rep_fy.publish(Float32(data=float(rep_fy)))
         self.pub_apf_repulsion.publish(Float32(data=float(rep_magnitude)))
         self.pub_apf_correction.publish(Float32(data=float(self.apf_raw_correction)))
 
-    def server_communication_callback(self, message):
-        if self.get_parameter('mission_enable').value:
-            self.mission.on_server(message, self.get_clock().now())
+    def server_communication_callback(self, message: ServerCommunication) -> None:
+        self.mission_manager.on_server_communication(message)
 
-    def send_server_update(self, text_msg: str):
-        srv = ServerCommunication()
-        srv.src  = 1
-        srv.dest = 2
-        srv.uid  = 100
-        srv.ack  = 0
-        srv.msg  = text_msg
-        self.publisher_server.publish(srv)
+    def qr_detection_callback(self, message: String) -> None:
+        self.mission_manager.on_qr_detected(message.data.strip(), self.get_clock().now())
 
-    def qr_detection_callback(self, message):
-        self.mission.on_qr(message.data.strip())
-
-    def sign_board_callback(self, message):
-        # A sign map like 'A=L B=R' — the mission picks the entry for the
-        # current target letter and publishes /turn_intent for edge_vectors.
-        # Plain 'left'/'right'/'straight' text keeps the old direct wiring.
-        if '=' in message.data:
-            self.mission.on_sign_board(message.data)
-            return
-        sign_text = message.data.lower()
-        for word in ('left', 'right', 'straight'):
-            if word in sign_text:
-                self.publisher_turn_intent.publish(String(data=word))
-                break
+    def sign_board_callback(self, message: String) -> None:
+        self.mission_manager.on_sign_board(message.data)
 
 
 def main(args=None):
@@ -1560,7 +1471,6 @@ def main(args=None):
     finally:
         node.destroy_node()
         rclpy.shutdown()
-
 
 if __name__ == '__main__':
     main()

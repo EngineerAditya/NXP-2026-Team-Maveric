@@ -43,11 +43,20 @@ import cv2
 
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 from sensor_msgs.msg import CompressedImage, CameraInfo
 from std_msgs.msg import Float32, Bool, String
 from synapse_msgs.msg import BezierTrajectory, BezierCurve
 
 QOS_PROFILE_DEFAULT = 10
+# Latched QoS for /turn_intent so the one-shot intent survives publisher/
+# subscriber startup ordering; must match the controller's publisher QoS.
+QOS_LATCHED = QoSProfile(
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+)
 
 # Fallback camera intrinsics, used only until the first /camera/camera_info.
 DEFAULT_FX = 277.19135284
@@ -63,8 +72,10 @@ BEV_W  = 240      # BEV width  (px)
 BEV_H  = 360      # BEV height (px)
 
 # Forward distances (m) at which the centreline is sampled for the output curve.
-# All must be strictly less than D_FAR.
-SAMPLE_D = (0.60, 1.00, 1.50)
+# All must be strictly less than D_FAR.  The far point sets the preview horizon:
+# 1.80 m is ~1.06 s at 1.7 m/s, so curvature-based braking can begin before the
+# rover enters the turn (1.50 m gave only 0.88 s).
+SAMPLE_D = (0.60, 1.20, 1.80)
 
 
 class EdgeVectorsPublisher(Node):
@@ -74,15 +85,21 @@ class EdgeVectorsPublisher(Node):
         # Tunable parameters.
         self.declare_parameter('camera_height_m', 0.196)   # camera height above ground (m); tune until a straight road's borders are vertical in the BEV
         self.declare_parameter('dark_thresh', 50)         # intensity at/below which a pixel is a border or obstacle (0-255)
-        self.declare_parameter('alpha_poly', 0.35)         # centreline EMA weight for the newest frame (0 = frozen, 1 = no smoothing)
+        self.declare_parameter('line_buffer_px', 4)        # horizontal virtual buffer radius around black line (px; 4 px radius = 9 px buffer width, thicker than real line)
+        self.declare_parameter('alpha_poly', 0.50)         # centreline EMA weight for the newest frame (0 = frozen, 1 = no smoothing); raised for 1.7 m/s, where EMA lag steers late into turns
         self.declare_parameter('min_track_rows', 8)        # minimum tracked rows required to accept a fit
-        self.declare_parameter('obstacle_min_width_px', 6) # corridor narrower than this (px) is treated as blocked
+        self.declare_parameter('obstacle_min_width_px', 2.5) # corridor narrower than this (px) is treated as blocked
         self.declare_parameter('intersection_width_factor', 1.9)  # width-ratio junction threshold (reserved for tuning)
-        self.declare_parameter('intersection_confirm', 4)  # consecutive open-road frames before the intersection flag latches
+        self.declare_parameter('intersection_confirm', 3)  # consecutive open-road frames before the intersection flag latches; each frame of hysteresis is ~10-17 cm at 1.7 m/s
         self.declare_parameter('default_turn_intent', 'straight')  # branch preference at junctions until /turn_intent overrides it
+        self.declare_parameter('turn_hold_sec', 4.5)  # how long the branch bias stays active after the last sign-board decision; the window covers distance, so it shortens as speed rises — a stale bias past the junction causes wobble
         self.turn_intent = self.get_parameter('default_turn_intent').value
-        self.declare_parameter('intersection_bias_frac', 0.32)  # how far off-center (0-0.5) to pull the corridor walk in open rows; 0.5 = hug a wall
-        self.declare_parameter('open_row_streak_min', 2)        # consecutive open rows required before the bias engages, walking upward
+        self._turn_intent_ns = None    # stamp of the last left/right decision; None = no active turn window
+        # Roof-shadow detector.  A hospital's overhanging roof throws a band of
+        # shade across the road; the zone stop uses its distance as a stop cue.
+        # Separate threshold from dark_thresh so shadows never become walls.
+        self.declare_parameter('shadow_thresh', 110)      # intensity below which a pixel counts as roof shade
+        self.declare_parameter('shadow_span_frac', 0.6)   # fraction of the corridor a shadow must span to count as a band
 
         # BEV pixels per metre, derived from the window definition above.
         self.px_per_m_x = BEV_W / (2.0 * L_MAX)
@@ -105,12 +122,16 @@ class EdgeVectorsPublisher(Node):
         self.create_subscription(CameraInfo, '/camera/camera_info',
                                  self.camera_info_callback, QOS_PROFILE_DEFAULT)
         self.create_subscription(String, '/turn_intent',
-                                 self.turn_intent_callback, QOS_PROFILE_DEFAULT)
+                                 self.turn_intent_callback, QOS_LATCHED)
 
         # Publishers consumed by the controller.
         self.pub_traj  = self.create_publisher(BezierTrajectory, '/bezier_trajectory', QOS_PROFILE_DEFAULT)
         self.pub_conf  = self.create_publisher(Float32, '/lane_confidence', QOS_PROFILE_DEFAULT)
         self.pub_inter = self.create_publisher(Bool, '/intersection_detected', QOS_PROFILE_DEFAULT)
+        # Road geometry 'left|right|width|n' (m) — the zone stop's lidar reference.
+        self.pub_edges = self.create_publisher(String, '/lane_edges', QOS_PROFILE_DEFAULT)
+        # Distance (m) to the nearest shadow band spanning the road, or -1 if none.
+        self.pub_shadow = self.create_publisher(Float32, '/shadow_distance', QOS_PROFILE_DEFAULT)
         # Debug publishers.
         self.pub_obstacle = self.create_publisher(Float32, '/debug/obstacle_distance', QOS_PROFILE_DEFAULT)
         self.pub_curv     = self.create_publisher(Float32, '/debug/lane_curvature', QOS_PROFILE_DEFAULT)
@@ -154,8 +175,17 @@ class EdgeVectorsPublisher(Node):
             self.get_logger().info(f'IPM rebuilt from camera_info: fx={fx:.1f} cx={cx:.1f} cy={cy:.1f}')
 
     def turn_intent_callback(self, msg):
-        """Latch the requested branch direction ('left' / 'right' / 'straight')."""
+        """Latch the requested branch direction ('left' / 'right' / 'straight').
+
+        Each left/right decision (re)opens a turn_hold_sec window during which
+        the centreline is biased toward that branch — the intersection detector
+        is not required to fire.  'straight' closes the window immediately.
+        """
         self.turn_intent = msg.data.lower().strip()
+        if self.turn_intent in ('left', 'right'):
+            self._turn_intent_ns = self.get_clock().now().nanoseconds
+        else:
+            self._turn_intent_ns = None
 
     # ------------------------------------------------------------------
     # Geometry helpers
@@ -171,7 +201,7 @@ class EdgeVectorsPublisher(Node):
     # ------------------------------------------------------------------
     # Core perception
     # ------------------------------------------------------------------
-    def _corridor_track(self, wall, dark):
+    def _corridor_track(self, wall, dark, dark_raw=None):
         """Follow the drivable corridor's midline from the rover upward.
 
         Each BEV row is scanned outward from the current centre column to the
@@ -187,19 +217,18 @@ class EdgeVectorsPublisher(Node):
             lreal      : per row, True if the left wall was a real border (not the FOV edge)
             rreal      : per row, True if the right wall was a real border
         """
+        if dark_raw is None:
+            dark_raw = dark
         min_w = int(self.get_parameter('obstacle_min_width_px').value)
-        bias_frac = float(self.get_parameter('intersection_bias_frac').value)
-        open_streak_min = int(self.get_parameter('open_row_streak_min').value)
         rows, centers, widths, lreal, rreal = [], [], [], [], []
         cx = BEV_W // 2                      # the rover sits at the BEV centre column (L = 0)
         obstacle_D = None
-        open_streak = 0                      # consecutive open (real-border-missing) rows walked so far
         for by in range(BEV_H - 1, -1, -1):
             if self.fov_mask[by].sum() < 6:  # skip the narrow near-apex rows
                 continue
             c = min(max(cx, 1), BEV_W - 2)
             wr = wall[by]
-            if dark[by, c]:                  # a solid object sits dead ahead in the corridor
+            if dark_raw[by, c]:              # a solid object sits dead ahead in the corridor
                 obstacle_D = D_FAR - by / self.px_per_m_y
                 break
             left = np.where(wr[:c])[0]
@@ -208,38 +237,14 @@ class EdgeVectorsPublisher(Node):
             xr = (right[0] + c) if right.size else BEV_W - 1
             w = xr - xl
             if w < min_w:                    # corridor pinched shut -> stop tracking
-                if dark[by].any():
+                if dark_raw[by].any():
                     obstacle_D = D_FAR - by / self.px_per_m_y
                 break
-
-            is_l_real = xl > 0 and bool(dark[by, xl - 1])
-            is_r_real = xr < BEV_W - 1 and bool(dark[by, xr + 1])
-
-            # An "open" row -- at least one side has no real border, just the
-            # FOV edge -- means the road has opened into a junction here. On
-            # a purely-geometric midpoint, the walk drifts wherever the open
-            # side happens to pull it (usually toward whichever branch is
-            # wider in the BEV, not the commanded one). Once we've seen a
-            # short streak of open rows (debounces a single noisy gap) and a
-            # turn has been commanded, deliberately pull the walk off-centre
-            # toward that branch instead of splitting the corridor 50/50.
-            if not (is_l_real and is_r_real):
-                open_streak += 1
-            else:
-                open_streak = 0
-
-            if open_streak >= open_streak_min and self.turn_intent in ('left', 'right'):
-                # frac < 0.5 pulls toward xl (more negative bx -> more left,
-                # per _L_of_bx); frac > 0.5 pulls toward xr (more right).
-                frac = 0.5 - bias_frac if self.turn_intent == 'left' else 0.5 + bias_frac
-                mid = int(round(xl + frac * (xr - xl)))
-                mid = min(max(mid, xl + 1), xr - 1)  # never actually touch a wall
-            else:
-                mid = (xl + xr) // 2
-
+            mid = (xl + xr) // 2
             rows.append(by); centers.append(mid); widths.append(w)
-            lreal.append(is_l_real)
-            rreal.append(is_r_real)
+            # Record whether each side was bounded by a real border or just the FOV edge.
+            lreal.append(xl > 0 and bool(dark[by, xl - 1]))
+            rreal.append(xr < BEV_W - 1 and bool(dark[by, xr + 1]))
             cx = mid
         return rows, centers, widths, obstacle_D, lreal, rreal
 
@@ -252,15 +257,57 @@ class EdgeVectorsPublisher(Node):
         bev = cv2.warpPerspective(image, self.M_img2bev, (BEV_W, BEV_H), flags=cv2.INTER_LINEAR)
         gray = cv2.cvtColor(bev, cv2.COLOR_BGR2GRAY)
         t_dark = int(self.get_parameter('dark_thresh').value)
-        dark = gray < t_dark
+        dark_raw = gray < t_dark
+
+        buf_px = int(self.get_parameter('line_buffer_px').value)
+        if buf_px > 0:
+            # 1D horizontal structuring element to expand black line horizontally without smearing vertically
+            kernel = np.ones((1, 2 * buf_px + 1), dtype=np.uint8)
+            dark = cv2.dilate(dark_raw.astype(np.uint8), kernel) > 0
+        else:
+            dark = dark_raw
+
         wall = dark | (~self.fov_mask)       # the corridor scan stops at a border or the FOV edge
 
-        rows, centers, widths, obstacle_D, lreal, rreal = self._corridor_track(wall, dark)
+        rows, centers, widths, obstacle_D, lreal, rreal = self._corridor_track(
+            wall, dark, dark_raw=dark_raw)
 
         result = {'fit': None, 'samples': None, 'confidence': 0.0,
                   'intersection': False, 'obstacle_D': obstacle_D,
-                  'curvature': 0.0, 'heading': 0.0, 'bev': bev, 'dark': dark,
-                  'rows': rows, 'centers': centers}
+                  'curvature': 0.0, 'heading': 0.0, 'bev': bev,
+                  'dark': dark, 'dark_raw': dark_raw,
+                  'rows': rows, 'centers': centers, 'edges': None,
+                  'shadow_D': -1.0}
+
+        # Roof-shadow band: the nearest forward distance at which shade covers
+        # most of the corridor.  Computed on its own threshold and used ONLY for
+        # this report -- `dark`, `wall`, the corridor track, the confidence and
+        # the published trajectory are all left exactly as they were.
+        if rows:
+            s_thr = int(self.get_parameter('shadow_thresh').value)
+            need = float(self.get_parameter('shadow_span_frac').value)
+            shade = (gray < s_thr) & self.fov_mask
+            for by, cn, wd in zip(rows, centers, widths):   # rows run near -> far
+                xl = max(int(cn - wd // 2), 0)
+                xr = min(int(cn + wd // 2), BEV_W - 1)
+                if xr - xl < 4:
+                    continue
+                if float(shade[by, xl:xr + 1].mean()) >= need:
+                    result['shadow_D'] = float(D_FAR - by / self.px_per_m_y)
+                    break
+
+        # Road edges, from the rows where both borders are genuine black lines.
+        # left is +ve to the left of the rover, right is +ve to its right.
+        if rows:
+            solid = [(cn, wd) for cn, wd, lr, rr in zip(centers, widths, lreal, rreal)
+                     if lr and rr]
+            if len(solid) >= 4:
+                cn_a = np.array([s[0] for s in solid], dtype=float)
+                wd_a = np.array([s[1] for s in solid], dtype=float)
+                result['edges'] = (float(np.median(self._L_of_bx(cn_a - wd_a / 2.0))),
+                                   float(-np.median(self._L_of_bx(cn_a + wd_a / 2.0))),
+                                   float(np.median(wd_a) / self.px_per_m_x),
+                                   len(solid))
 
         min_rows = int(self.get_parameter('min_track_rows').value)
         if len(rows) < min_rows:
@@ -295,12 +342,28 @@ class EdgeVectorsPublisher(Node):
         rr = np.array(rreal, dtype=bool)
         midband = (r < BEV_H * 0.70) & (r > BEV_H * 0.30)
         open_frac = float(np.mean(~(lr[midband] & rr[midband]))) if midband.sum() >= 4 else 0.0
-        confirm = int(self.get_parameter('intersection_confirm').value)
         if open_frac > 0.5:
-            self._intersection_count = min(self._intersection_count + 1, confirm + 20)
+            self._intersection_count += 1
         else:
             self._intersection_count = max(0, self._intersection_count - 1)
-        result['intersection'] = self._intersection_count >= confirm
+        detected = self._intersection_count >= int(self.get_parameter('intersection_confirm').value)
+
+        # A finalised sign-board decision opens its own turn window: the branch
+        # bias applies for turn_hold_sec after the last left/right intent, with
+        # no dependency on the border-based detector above.  The flag below also
+        # feeds the controller's CTE-brake bypass, so the deliberate lateral
+        # offset is not mistaken for tracking error.
+        turn_active = False
+        if self._turn_intent_ns is not None:
+            age = (self.get_clock().now().nanoseconds - self._turn_intent_ns) * 1e-9
+            if age <= float(self.get_parameter('turn_hold_sec').value):
+                turn_active = True
+            else:
+                # Window over: also drop the latched direction so a stale sign
+                # decision cannot bias a later, unrelated junction.
+                self._turn_intent_ns = None
+                self.turn_intent = 'straight'
+        result['intersection'] = detected or turn_active
 
         # Do not sample the centreline beyond what was tracked, or past an obstacle.
         max_D = D_FAR - r.min() / self.px_per_m_y
@@ -326,9 +389,9 @@ class EdgeVectorsPublisher(Node):
             # Optional lateral bias toward the commanded branch at a junction.
             if result['intersection']:
                 if self.turn_intent == 'left':
-                    L += 0.20
+                    L += 0.30
                 elif self.turn_intent == 'right':
-                    L -= 0.20
+                    L -= 0.30
             dxdby = 2.0 * a * by + b
             if i == 0 and near_slope is not None:      # use the local slope for the near heading
                 dxdby = near_slope
@@ -362,6 +425,10 @@ class EdgeVectorsPublisher(Node):
 
         self.pub_conf.publish(Float32(data=float(res['confidence'])))
         self.pub_inter.publish(Bool(data=bool(res['intersection'])))
+        if res['edges'] is not None:
+            l, r, w, n = res['edges']
+            self.pub_edges.publish(String(data=f'{l:.3f}|{r:.3f}|{w:.3f}|{n}'))
+        self.pub_shadow.publish(Float32(data=float(res.get('shadow_D', -1.0))))
         self.pub_obstacle.publish(Float32(data=float(res['obstacle_D'] if res['obstacle_D'] else -1.0)))
         self.pub_curv.publish(Float32(data=float(res['curvature'])))
         self.pub_head.publish(Float32(data=float(res['heading'])))
@@ -394,9 +461,14 @@ class EdgeVectorsPublisher(Node):
         self._publish_debug(res)
 
     def _publish_debug(self, res):
-        """Render and publish the BEV overlay (borders red, centreline yellow, samples magenta)."""
+        """Render and publish the BEV overlay (buffer orange, real borders red, centreline yellow, samples magenta)."""
         bev = res['bev'].copy()
-        bev[res['dark'] & self.fov_mask] = (0, 0, 255)       # borders / obstacles in red
+        if 'dark_raw' in res and res['dark_raw'] is not None:
+            buffer_mask = (res['dark'] & ~res['dark_raw']) & self.fov_mask
+            bev[buffer_mask] = (0, 140, 255)                   # virtual black line buffer in orange
+            bev[res['dark_raw'] & self.fov_mask] = (0, 0, 255) # real black line in red
+        else:
+            bev[res['dark'] & self.fov_mask] = (0, 0, 255)     # borders / obstacles in red
         if res['fit'] is not None:
             a, b, cc = res['fit']
             for by in range(BEV_H):                          # centreline in yellow

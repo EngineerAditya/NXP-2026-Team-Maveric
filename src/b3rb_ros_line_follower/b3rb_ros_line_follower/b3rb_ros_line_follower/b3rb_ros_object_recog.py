@@ -15,90 +15,70 @@
 # ---------------------------------------------------------------------------
 # Sign-board reader for the B3RB buggy.
 #
-# The board always shows the same six letters "A B C X Y Z" left-to-right; only
-# the arrows change.  So this is six ternary classifications, not OCR.
+# The overhead sign gantry always shows the SAME six letters "A B C X Y Z"
+# left-to-right; only the arrow under each letter changes between boards. So
+# this is not OCR: it is six ternary arrow classifications (LEFT / UP / RIGHT).
 #
-# What matters is the DECISION per board approach, not per frame.  Measured on a
-# 500 s Raceway_1 drive: per-frame reads are ~50% wrong, yet a per-panel majority
-# over an approach is right 11 times in 12.  So this node reads every frame it
-# can, and only publishes once a whole approach has agreed.
+# Pipeline per frame (deliberately simple; robustness comes from voting):
+#   1. Crop to above the horizon — the gantry is always there.
+#   2. Green-segment and take the largest green blob = the board.
+#   3. Reject the blank green back face and boards too far to read.
+#   4. Split the board into 6 equal panels; read the arrow in each.
+#   5. Majority-vote across recent frames, then publish the full map once.
 #
-# Two independent readers run per frame:
-#   quad - segment green, take the board's quadrilateral, slice it into 6 columns
-#          by interpolating the corners, rectify each arrow cell.  Correct under
-#          tilt/perspective, where an axis-aligned box fails.  Never produced a
-#          wrong decision in testing, but is silent on ~half of approaches.
-#   bbox - the original axis-aligned box + row-profile band split.  Noisier per
-#          frame but far higher recall.  Used only when quad stays silent.
-#
-# A decision is emitted only when every panel's majority holds >= vote_conf of
-# the votes.  Below that the node stays silent: no reading at a junction is
-# recoverable, a wrong one sends the rover to the wrong hospital.
-#
-# Output on /sign_board_detection (std_msgs/String):
+# Output on /sign_board_detection (std_msgs/String), e.g.:
 #   "A=L B=U C=L X=R Y=L Z=U"
+# The controller indexes this by its current target letter and pushes the
+# matching /turn_intent (left/right/straight) — the edge-vector node does the
+# actual steering bias; nothing here drives.
 # ---------------------------------------------------------------------------
 
-from collections import Counter, deque
-from typing import Dict, List, Optional, Tuple
+from collections import deque
 
-import cv2
-import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 from sensor_msgs.msg import CompressedImage
-from std_msgs.msg import Bool, String
+from std_msgs.msg import String
+import cv2
+import numpy as np
 
 QOS = 10
+# Latched: the controller starts ~8 s after this node, so the first board
+# reading must survive until its subscriber exists.
+QOS_LATCHED = QoSProfile(
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+)
 LETTERS = 'ABCXYZ'
 
 
 class ObjectRecognizer(Node):
-    """Reads the sign board and publishes the letter->arrow map."""
+    """Reads the overhead sign gantry and publishes the letter->arrow map."""
 
     def __init__(self):
         super().__init__('object_recognizer')
 
-        # --- segmentation ---
-        self.declare_parameter('green_lo', [35, 40, 40])
-        self.declare_parameter('green_hi', [95, 255, 255])
-        self.declare_parameter('white_thresh', 140)
-        # --- board gates ---
-        self.declare_parameter('min_board_w', 120)     # px; narrower => too far
-        self.declare_parameter('center_tol_frac', 0.18)
-        # --- geometry ---
-        self.declare_parameter('split_ratio', 0.55)    # letters above, arrows below
-        self.declare_parameter('up_ratio', 0.90)       # bh/bw above this => UP
-        # --- decision layer ---
-        self.declare_parameter('vote_conf', 0.60)          # quad stream: per-panel majority share
-        self.declare_parameter('vote_conf_fallback', 0.50)  # bbox stream is noisier per frame
-        self.declare_parameter('vote_min_reads', 3)
-        self.declare_parameter('approach_gap_sec', 3.0)
-        # Known board patterns, in LETTERS order.  Only 10 of the 3^6 = 729
-        # possible maps are real boards, so a read matching none of them is
-        # provably wrong.  Used as a PREFERENCE, not a filter: if at least
-        # vote_min_reads of the votes match a known board those votes are used,
-        # otherwise every vote counts.  A world with different boards therefore
-        # degrades to plain voting instead of going silent.  Clear the list to
-        # disable.
-        self.declare_parameter('known_patterns', [
-            'LULRLU', 'URUULR', 'RURLUR', 'RLUURL', 'LRRLLR',
-            'RLLLRL', 'RRLRRL', 'RRLRRR', 'LLRLLL', 'RLRRRL'])
+        # Tunables (safe defaults; adjust green_* against the live render if needed).
+        self.declare_parameter('green_lo', [35, 40, 40])   # HSV lower bound for sign green
+        self.declare_parameter('green_hi', [95, 255, 255])  # HSV upper bound
+        self.declare_parameter('min_board_w', 120)   # px; narrower => board too far to read
+        self.declare_parameter('white_thresh', 140)  # grey level counted as a glyph pixel
+        self.declare_parameter('vote_frames', 5)     # consecutive agreeing reads before publishing
+        self.declare_parameter('center_tol_frac', 0.18)  # board centre must be within this frac of image width from centre
 
-        self.create_subscription(CompressedImage, '/camera/image_raw/compressed',
-                                 self.camera_image_callback, QOS)
-        self.publisher_sign = self.create_publisher(String, '/sign_board_detection', QOS)
-        # Per-frame "is a board in view".  The map above is published once per
-        # approach, so it cannot tell the controller WHEN the board leaves the
-        # frame - and that moment is what marks arrival at the junction.
-        self.publisher_visible = self.create_publisher(Bool, '/sign_board_visible', QOS)
+        self.subscription_camera = self.create_subscription(
+            CompressedImage, '/camera/image_raw/compressed',
+            self.camera_image_callback, QOS)
+        self.publisher_sign = self.create_publisher(
+            String, '/sign_board_detection', QOS_LATCHED)
 
-        self.quad_reads: List[str] = []
-        self.bbox_reads: List[str] = []
-        self.last_seen = None
-        self.published = None
+        self.recent = deque(maxlen=int(self.get_parameter('vote_frames').value))
+        self.last_published = None
 
-        self.get_logger().info('Object Recognizer ready (quad slicing + approach vote).')
+        self.get_logger().info('Object Recognizer ready (arrow-classifier, no OCR).')
 
     # ------------------------------------------------------------------
     def camera_image_callback(self, message):
@@ -106,146 +86,57 @@ class ObjectRecognizer(Node):
         if image is None:
             return
 
-        now = self.get_clock().now().nanoseconds / 1e9
-        gap = self.get_parameter('approach_gap_sec').value
-        if self.last_seen is not None and now - self.last_seen > gap:
-            self._reset()                      # board left view -> new approach
+        reading = self.read_board(image)      # dict like {'A':'L',...} or None
+        if reading is None:
+            return                            # unsure frame — cost nothing, just skip
 
-        roi = image[:image.shape[0] // 2]      # the board is above the horizon
-        quad, box = self._find_board(roi)
-        seen = (quad is not None) or (box is not None)
-        self.publisher_visible.publish(Bool(data=seen))
-        if not seen:
-            return
-        self.last_seen = now
+        key = tuple(reading[k] for k in LETTERS)
+        self.recent.append(key)
 
-        if quad is not None:
-            r = self._read_quad(roi, quad)
-            if r:
-                self.quad_reads.append(r)
-        if box is not None:
-            r = self._read_bbox(roi, box)
-            if r:
-                self.bbox_reads.append(r)
-
-        decision = (self._decide(self.quad_reads) or
-                    self._decide(self.bbox_reads,
-                                 float(self.get_parameter('vote_conf_fallback').value)))
-        if decision and decision != self.published:
-            self.published = decision
-            text = ' '.join(f'{k}={v}' for k, v in zip(LETTERS, decision))
+        # Publish only when the recent frames agree (a stable, confident read),
+        # and only when that map is new — so we emit once per board.
+        if len(self.recent) == self.recent.maxlen and len(set(self.recent)) == 1:
+            text = ' '.join(f'{k}={reading[k]}' for k in LETTERS)
             self.publisher_sign.publish(String(data=text))
             self.get_logger().info(f'Sign board: {text}')
 
-    def _reset(self):
-        self.quad_reads.clear()
-        self.bbox_reads.clear()
-        self.published = None
-
     # ------------------------------------------------------------------
-    def _find_board(self, roi) -> Tuple[Optional[np.ndarray], Optional[tuple]]:
-        """Return (ordered quad, bounding box) of the board, either may be None."""
+    def read_board(self, image):
+        """Locate the board and read its six arrows. Returns a dict or None."""
+        roi = image[:image.shape[0] // 2]                 # gantry is above the horizon
         hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
         lo = np.array(self.get_parameter('green_lo').value, np.uint8)
         hi = np.array(self.get_parameter('green_hi').value, np.uint8)
         mask = cv2.inRange(hsv, lo, hi)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+
         cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not cnts:
-            return None, None
-        big = max(cnts, key=cv2.contourArea)
-        x, y, w, h = cv2.boundingRect(big)
+            return None
+        x, y, w, h = cv2.boundingRect(max(cnts, key=cv2.contourArea))
+
+        # Gates: wide-and-short like a sign (rejects trees), and close enough to read.
         if w < int(self.get_parameter('min_board_w').value) or h < 18:
-            return None, None
-        if w < 2.0 * h:                        # a board is wide and short
-            return None, None
+            return None
+        if w < 2.0 * h:                                   # a real board is ~4.5:1, never tall
+            return None
+        # Centre gate: only read the gantry we are driving TOWARD, which spans the
+        # road ahead and sits near the image centre. Boards off to the side belong
+        # to other junctions and are seen edge-on -> garbage. Ignore them.
         tol = float(self.get_parameter('center_tol_frac').value) * roi.shape[1]
         if abs((x + w / 2.0) - roi.shape[1] / 2.0) > tol:
-            return None, None                  # not the board we are driving at
-
-        peri = cv2.arcLength(big, True)
-        ap = cv2.approxPolyDP(big, 0.02 * peri, True)
-        pts = (ap.reshape(4, 2).astype('float32') if len(ap) == 4
-               else cv2.boxPoints(cv2.minAreaRect(big)).astype('float32'))
-        return self._order_points(pts), (x, y, w, h)
-
-    @staticmethod
-    def _order_points(pts):
-        r = np.zeros((4, 2), 'float32')
-        s = pts.sum(axis=1); r[0] = pts[np.argmin(s)]; r[2] = pts[np.argmax(s)]
-        d = np.diff(pts, axis=1); r[1] = pts[np.argmin(d)]; r[3] = pts[np.argmax(d)]
-        return r
-
-    # ------------------------------------------------------------------
-    def _read_quad(self, roi, quad) -> Optional[str]:
-        """Slice the board quad into 6 arrow cells and classify each."""
-        tl, tr, br, bl = quad
-        s = float(self.get_parameter('split_ratio').value)
-        out = ''
-        for i in range(6):
-            a0, a1 = i / 6.0, (i + 1) / 6.0
-            ctl = tl + (tr - tl) * a0; ctr = tl + (tr - tl) * a1
-            cbl = bl + (br - bl) * a0; cbr = bl + (br - bl) * a1
-            ml = ctl + (cbl - ctl) * s; mr = ctr + (cbr - ctr) * s
-            src = np.array([ml, mr, cbr, cbl], 'float32')
-            dst = np.array([[0, 0], [63, 0], [63, 47], [0, 47]], 'float32')
-            cell = cv2.warpPerspective(roi, cv2.getPerspectiveTransform(src, dst), (64, 48))
-            d = self._classify_cell(cell)
-            if d is None:
-                return None
-            out += d
-        return out
-
-    def _classify_cell(self, cell) -> Optional[str]:
-        """Classify one rectified arrow cell.
-
-        The white panel dividers run the full height of the cell and would
-        dominate the glyph's bounding box, so components touching the top or
-        bottom edge are dropped first.  Left/right touching components are KEPT:
-        a wide L/R arrow legitimately reaches the cell edge, and dropping those
-        was measured to delete the arrow itself on the narrower Raceway_1 boards.
-        """
-        gray = cv2.cvtColor(cell, cv2.COLOR_BGR2GRAY)
-        thr = int(self.get_parameter('white_thresh').value)
-        _, th = cv2.threshold(gray, thr, 255, cv2.THRESH_BINARY)
-        n, lab, stats, _ = cv2.connectedComponentsWithStats(th, 8)
-        h, w = th.shape
-        clean = np.zeros_like(th)
-        for i in range(1, n):
-            y = stats[i, cv2.CC_STAT_TOP]; bh = stats[i, cv2.CC_STAT_HEIGHT]
-            if stats[i, cv2.CC_STAT_AREA] < 15:
-                continue
-            if y == 0 or y + bh >= h:
-                continue
-            clean[lab == i] = 255
-        cnts, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not cnts:
             return None
-        g = max(cnts, key=cv2.contourArea)
-        x, y, bw, bh = cv2.boundingRect(g)
-        if bw == 0 or bh == 0:
-            return None
-        if float(bh) / float(bw) > float(self.get_parameter('up_ratio').value):
-            return 'U'
-        # Horizontal arrow: the head carries more mass than the shaft.  Split at
-        # the GLYPH's own midpoint - splitting at the cell centre swaps L and R
-        # whenever the arrow sits off-centre in its cell.
-        gm = np.zeros_like(clean)
-        cv2.drawContours(gm, [g], -1, 255, -1)
-        mid = x + bw // 2
-        left = int(np.sum(gm[:, :mid])); right = int(np.sum(gm[:, mid:]))
-        if left == right:
-            return None
-        return 'L' if left > right else 'R'
 
-    # ------------------------------------------------------------------
-    def _read_bbox(self, roi, box) -> Optional[str]:
-        """Axis-aligned fallback: row-profile band split inside the board box."""
-        x, y, w, h = box
         gray = cv2.cvtColor(roi[y:y + h, x:x + w], cv2.COLOR_BGR2GRAY)
         white = (gray > int(self.get_parameter('white_thresh').value)).astype(np.uint8)
-        if white.sum() < 100:
-            return None                        # blank back face
+        if white.sum() < 100:                             # blank green back face
+            return None
+
+        # Find the arrow row-band. Each panel stacks a big white LETTER over a
+        # smaller white ARROW, separated by a gap. The green box can bleed below
+        # the sign (road glare), so we don't trust its height: instead we read the
+        # white-per-row profile, take the strongest band in the top half as the
+        # letters, and the first band below it as the arrows.
         prof = white.sum(1).astype(int)
         thr = max(int(1.8 * np.percentile(prof, 25)), 15)
         bands = self._row_bands(prof, thr)
@@ -256,17 +147,21 @@ class ObjectRecognizer(Node):
         below = [b for b in bands if b[0] >= letters[1]]
         if not below:
             return None
-        a0, a1 = below[0]
-        out = ''
-        for i in range(6):
-            d = self._classify_band(white[a0:a1, i * w // 6:(i + 1) * w // 6])
+        a0, a1 = below[0]                                 # arrow band
+
+        out = {}
+        for i, k in enumerate(LETTERS):
+            col = white[a0:a1, i * w // 6:(i + 1) * w // 6]
+            d = self.classify_arrow(col)
             if d is None:
-                return None
-            out += d
+                return None                               # one unreadable panel -> skip frame
+            out[k] = d
         return out
 
+    # ------------------------------------------------------------------
     @staticmethod
     def _row_bands(prof, thr):
+        """Contiguous runs (start, end) where the row profile exceeds `thr`."""
         bands, start = [], None
         for i, v in enumerate(prof):
             if v > thr and start is None:
@@ -277,43 +172,34 @@ class ObjectRecognizer(Node):
             bands.append((start, len(prof)))
         return [b for b in bands if b[1] - b[0] >= 2]
 
+    # ------------------------------------------------------------------
     @staticmethod
-    def _classify_band(band):
+    def classify_arrow(band):
+        """Classify one panel's arrow into 'L' / 'U' / 'R'. Returns None if unclear.
+
+        `band` is the boolean (white) arrow row-band of one panel. We inset
+        horizontally to drop the divider lines, then use the white-pixel bounding
+        box: a vertical blob (bh >~ bw) is UP; a wide blob is horizontal, and the
+        arrowhead's side (more white mass) decides LEFT vs RIGHT. The 0.65 ratio
+        cut sits in the measured gap between UP (~0.9-1.4) and L/R (~0.42-0.45).
+        """
         ph, pw = band.shape
-        ix = int(0.17 * pw)
-        ys, xs = np.nonzero(band[:, ix:pw - ix])
+        ix = int(0.17 * pw)                               # inset past the divider lines
+        arrow = band[:, ix:pw - ix]
+        ys, xs = np.nonzero(arrow)
         if len(xs) < 8:
             return None
-        bw = xs.max() - xs.min(); bh = ys.max() - ys.min()
+
+        bw = xs.max() - xs.min()
+        bh = ys.max() - ys.min()
         if bh > 0.65 * bw:
             return 'U'
         mid = (xs.min() + xs.max()) // 2
-        l = np.count_nonzero(xs < mid); r = np.count_nonzero(xs >= mid)
-        if l == r:
+        left = np.count_nonzero(xs < mid)
+        right = np.count_nonzero(xs >= mid)
+        if left == right:
             return None
-        return 'L' if l > r else 'R'
-
-    # ------------------------------------------------------------------
-    def _decide(self, reads: List[str], conf: Optional[float] = None) -> Optional[str]:
-        """Per-panel majority over the approach, gated on agreement."""
-        need = int(self.get_parameter('vote_min_reads').value)
-        if conf is None:
-            conf = float(self.get_parameter('vote_conf').value)
-        known = list(self.get_parameter('known_patterns').value or [])
-        if known:
-            matching = [p for p in reads if p in known]
-            if len(matching) >= need:
-                reads = matching        # prefer votes that are a real board
-        if len(reads) < need:
-            return None
-        out = ''
-        for i in range(6):
-            c = Counter(p[i] for p in reads)
-            v, n = c.most_common(1)[0]
-            if n / float(len(reads)) < conf:
-                return None
-            out += v
-        return out
+        return 'L' if left > right else 'R'
 
 
 def main(args=None):

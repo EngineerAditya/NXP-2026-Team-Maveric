@@ -96,7 +96,7 @@ class QRDetector(Node):
         # Convert compressed image message to OpenCV format
         np_arr = np.frombuffer(message.data, np.uint8)
         image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-        
+
         # Guard to prevent crash if frame decoding fails
         if image is None:
             return
