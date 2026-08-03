@@ -49,13 +49,17 @@ TURN_MAX  =  1.0
 # Bezier sampling resolution
 N_PATH_SAMPLES = 50
 
-# QR Location mappings
+# QR Location mappings.  The server speaks UPPERCASE single letters (spec:
+# msg "A"/"X"), so the letters are stored uppercase and sent verbatim.
+# 'PARK' is internal only — the parking arrival message is "PARKED".
 LOC_RE = re.compile(r'\{LOC:\s*([A-Z_0-9]+)\}', re.IGNORECASE)
 BUILDING_TO_LETTER = {
-    'PATIENT_1': 'a', 'PATIENT_2': 'b', 'PATIENT_3': 'c',
-    'HOSPITAL_1': 'x', 'HOSPITAL_2': 'y', 'HOSPITAL_3': 'z',
-    'PARKING': 'park'
+    'PATIENT_1': 'A', 'PATIENT_2': 'B', 'PATIENT_3': 'C',
+    'HOSPITAL_1': 'X', 'HOSPITAL_2': 'Y', 'HOSPITAL_3': 'Z',
+    'PARKING': 'PARK'
 }
+PATIENT_LETTERS  = {'A', 'B', 'C'}
+HOSPITAL_LETTERS = {'X', 'Y', 'Z'}
 
 # Signboard mappings
 ARROW_MAP = {'L': 'left', 'R': 'right', 'U': 'straight'}
@@ -66,6 +70,7 @@ class MissionState(Enum):
     WAITING_ACK = 2
     WAITING_ASSIGNMENT = 3
     EXIT = 4
+    INVALID_CREEP = 5   # server said INVALID: nudge deeper into the zone, retry once
 
 
 class MissionPhase(Enum):
@@ -371,8 +376,8 @@ class MissionManager:
         self.mission_phase = MissionPhase.PATIENT  # start by looking for Patient 1
 
         # Target tracking — kept separate to avoid ambiguity.
-        # current_patient_target: letter of the patient we are currently hunting ('a', 'b', 'c').
-        # current_hospital_target: letter of the hospital the server assigned ('x', 'y', 'z'),
+        # current_patient_target: letter of the patient we are currently hunting ('A', 'B', 'C').
+        # current_hospital_target: letter of the hospital the server assigned ('X', 'Y', 'Z'),
         #                          or None when not yet assigned.
         self.current_patient_target: str = 'A'          # first patient is always 'A'
         self.current_hospital_target: Optional[str] = None
@@ -384,16 +389,28 @@ class MissionManager:
 
         self.last_sign_arrow: Optional[str] = None
 
+        # OUR uid counter: a NEW uid per new arrival message; retries of an
+        # unacked arrival reuse it.  Starts at 10 so the first arrival is 11.
         self.msg_uid = 10
         self.last_sent_msg: str = ""
         self.last_arrival_msg_time = self.node.get_clock().now()
         self.hold_position = False
+
+        # The server runs its OWN uid counter for its payloads; we echo it in
+        # our acks and use it to drop duplicate deliveries (re-sent because our
+        # ack was lost) without re-processing them.
+        self.last_server_uid: Optional[int] = None
 
         self.server_retry_count = 0
         self.MAX_RETRIES = 5
         self.ack_timeout_sec = self.node.get_parameter('ack_timeout_sec').value
         self.waiting_assignment_timeout_sec = self.node.get_parameter('waiting_assignment_timeout_sec').value
         self.last_assignment_wait_time: Optional[rclpy.time.Time] = None
+
+        # INVALID recovery (spec: creep deeper into the zone, retry once).
+        self.mission_creep_sec = self.node.get_parameter('mission_creep_sec').value
+        self.invalid_retry_used = False
+        self.t_creep: Optional[rclpy.time.Time] = None
 
         self.front_distance = float('inf')
         self._drive_log_counter = 0    # throttle debug prints to ~1 Hz
@@ -432,14 +449,36 @@ class MissionManager:
         self.node.get_logger().info(
             f"Zone stop holding at {building}. Contacting server with '{qr_text}'.")
         self.confirmed_arrival = None
+        self._send_arrival(qr_text, now)
+
+    def _send_arrival(self, letter: str, now: rclpy.time.Time,
+                      fresh: bool = True) -> None:
+        """Send an arrival message under a NEW uid; retries of it reuse the uid.
+
+        `fresh` is False for the INVALID retry: the uid still advances (spec
+        p.6 shows uid 11 -> INVALID -> resend as uid 12) but the one-retry
+        latch must survive so a second INVALID gives up instead of looping.
+        """
+        self.msg_uid = (self.msg_uid % 255) + 1  # wrap 1-255
+        if fresh:
+            self.invalid_retry_used = False
         self.hold_position = True
-        self.send_server_update(qr_text)
+        self.send_server_update(letter)
         self.state = MissionState.WAITING_ACK
         self.last_arrival_msg_time = now
         self.server_retry_count = 0
 
     def process_timer(self, now: rclpy.time.Time) -> None:
         """Called by the main drive loop to handle timeouts."""
+        if self.state == MissionState.INVALID_CREEP:
+            # Nudge deeper into the zone, then re-send the letter under a new uid.
+            if self.t_creep is not None and \
+                    (now - self.t_creep).nanoseconds / 1e9 >= self.mission_creep_sec:
+                self.node.get_logger().info(
+                    f"INVALID creep done — re-sending '{self.last_sent_msg}' with a new uid.")
+                self._send_arrival(self.last_sent_msg, now, fresh=False)
+            return
+
         if self.state == MissionState.WAITING_ASSIGNMENT:
             # Escape hatch: if the server never sends an assignment, resume after timeout.
             if self.last_assignment_wait_time is not None:
@@ -525,14 +564,10 @@ class MissionManager:
 
         # -------- PARKING QR (EXIT state, PARK phase) --------
         if self.state == MissionState.EXIT and self.mission_phase == MissionPhase.PARK:
-            if qr_text == "park":
+            if qr_text == "PARK":
                 self.node.get_logger().info(
                     "Parking QR confirmed. Stopping and notifying server.")
-                self.hold_position = True
-                self.send_server_update("PARKED")
-                self.state = MissionState.WAITING_ACK
-                self.last_arrival_msg_time = now
-                self.server_retry_count = 0
+                self._send_arrival("PARKED", now)
                 self.qr_consecutive_count = 0
             else:
                 self.node.get_logger().info(
@@ -544,15 +579,15 @@ class MissionManager:
 
         # -------- PATIENT QR (SEEKING, PATIENT phase) --------
         if self.mission_phase == MissionPhase.PATIENT:
-            if qr_text.lower() not in {'a', 'b', 'c'}:
+            if qr_text not in PATIENT_LETTERS:
                 self.node.get_logger().info(
                     f"[QR_DEBUG] PATIENT phase: '{qr_text}' is not a patient QR. Ignoring.")
                 return
-            if qr_text.lower() != self.current_patient_target.lower():
+            if qr_text != self.current_patient_target.upper():
                 self.node.get_logger().info(
                     f"[QR_DEBUG] Ignored patient '{qr_text}': expected '{self.current_patient_target}'")
                 return
-            if qr_text.lower() in {t.lower() for t in self.used_targets}:
+            if qr_text in {t.upper() for t in self.used_targets}:
                 self.node.get_logger().info(
                     f"[QR_DEBUG] Ignored '{qr_text}': already visited")
                 return
@@ -568,7 +603,7 @@ class MissionManager:
 
         # -------- HOSPITAL QR (SEEKING, HOSPITAL phase) --------
         if self.mission_phase == MissionPhase.HOSPITAL:
-            if qr_text.lower() not in {'x', 'y', 'z'}:
+            if qr_text not in HOSPITAL_LETTERS:
                 self.node.get_logger().info(
                     f"[QR_DEBUG] HOSPITAL phase: '{qr_text}' is not a hospital QR. Ignoring.")
                 return
@@ -576,7 +611,7 @@ class MissionManager:
                 self.node.get_logger().warn(
                     "[QR_DEBUG] Hospital QR scanned but current_hospital_target is None — ignoring.")
                 return
-            if qr_text.lower() != self.current_hospital_target.lower():
+            if qr_text != self.current_hospital_target.upper():
                 self.node.get_logger().warn(
                     f"[QR_DEBUG] WRONG HOSPITAL: scanned '{qr_text}', assigned is "
                     f"'{self.current_hospital_target}'. NOT sending to server.")
@@ -592,8 +627,46 @@ class MissionManager:
             self.qr_consecutive_count = 0
 
 
+    def _start_new_leg(self) -> None:
+        """Clear per-leg latches when the server hands us a new destination."""
+        self.qr_consecutive_count = 0
+        self.confirmed_arrival = None       # stale arrival must not carry into the next leg
+        self.last_sign_arrow = None
+        self.last_assignment_wait_time = None
+        self.hold_position = False
+
+    def _on_invalid(self, now: rclpy.time.Time) -> None:
+        """Server says our position does not match the letter we sent.
+
+        Negative marking has already happened.  Spec recovery: move further
+        into the zone, then re-send the letter under a NEW uid.  One retry
+        only — a second INVALID means we are simply at the wrong place, so
+        resume the route instead of bleeding points in a loop.
+        """
+        if self.invalid_retry_used:
+            self.node.get_logger().warn(
+                "INVALID again — abandoning this arrival and resuming the route.")
+            self.state = MissionState.SEEKING
+            self.hold_position = False
+            return
+        self.invalid_retry_used = True
+        self.node.get_logger().warn(
+            "Server said INVALID — creeping further into the zone, then retrying once.")
+        self.state = MissionState.INVALID_CREEP
+        self.t_creep = now
+        self.hold_position = False        # let the rover inch ahead
+
     def on_server_communication(self, message: ServerCommunication) -> None:
-        """Handle incoming server messages."""
+        """Handle incoming server messages (src=2, dest=1).
+
+        Protocol (NXP server communication example):
+          - our arrival gets an immediate quick-ack: ack=1, empty msg, OUR uid;
+          - ~1 s later the server sends a payload (next letter / OK / INVALID)
+            under its OWN uid, which we must ack within 1 s or it re-sends —
+            after 5 unacked retries the server stops the run.  So every payload
+            is acked in EVERY state, duplicates included, and de-duplicated by
+            the server's uid before processing.
+        """
         # Filter out our own echoed messages (we pub/sub the same topic)
         if message.src == 1:
             return
@@ -602,14 +675,9 @@ class MissionManager:
         self.node.get_logger().debug(
             f"[SERVER<-] uid={message.uid} ack={message.ack} msg='{message.msg}'")
 
-        # -- Server quick-ACK of our patient/hospital/park message --
-        # Accept in WAITING_ACK or WAITING_ASSIGNMENT (handles max-retry fallthrough).
-        if self.state in (MissionState.WAITING_ACK, MissionState.WAITING_ASSIGNMENT):
-            if message.ack == 1 and message.msg == "":
-                if self.state == MissionState.WAITING_ACK:
-                    # Normal path: uid must match what we sent
-                    if message.uid != self.msg_uid:
-                        return
+        # -- Server quick-ACK of our arrival: ack=1, empty msg, uid must match ours --
+        if message.ack == 1 and message.msg == "":
+            if self.state == MissionState.WAITING_ACK and message.uid == self.msg_uid:
                 location_label = (
                     self.current_hospital_target
                     if self.mission_phase == MissionPhase.HOSPITAL
@@ -624,62 +692,59 @@ class MissionManager:
                 self.hold_position = True          # stay inside the zone
                 self.state = MissionState.WAITING_ASSIGNMENT
                 self.last_assignment_wait_time = self.node.get_clock().now()
-                return
+            return
 
-        # -- Server assignment message --
-        if self.state in (MissionState.WAITING_ASSIGNMENT, MissionState.EXIT):
-            if message.ack == 0 and message.msg != "":
-                self.send_ack(message.uid)
+        # -- Server payload: assignment or verdict.  The final parking OK
+        # arrives with ack=1 AND a msg, so any non-empty msg is a payload. --
+        if message.msg == "":
+            return
+        # ALWAYS ack, in every state, duplicates included — the server retries
+        # an unacked payload 5x and then stops the run.
+        self.send_ack(message.uid)
+        if message.uid == self.last_server_uid:
+            return                          # duplicate — acked again, not re-processed
+        self.last_server_uid = message.uid
 
-                if self.state == MissionState.EXIT:
-                    if message.msg in ("OK", "INVALID"):
-                        self.node.get_logger().info(
-                            f"Parking validation from server: {message.msg}")
-                        if message.msg == "OK":
-                            self.hold_position = True  # mission fully complete
-                    else:
-                        self.node.get_logger().warn(
-                            f"Unexpected server msg in EXIT state: '{message.msg}'")
-                    return
+        now = self.node.get_clock().now()
+        text = message.msg.strip().upper()
+        self.node.get_logger().info(f"Server says: '{text}' (uid={message.uid})")
 
-                new_assignment = message.msg.strip().lower()
-                self.node.get_logger().info(f"Server assigned: '{new_assignment}'")
+        if text == 'INVALID':
+            self._on_invalid(now)
+            return
 
-                self.msg_uid = (self.msg_uid % 255) + 1  # wrap 1-255
-                self.qr_consecutive_count = 0
-                self.confirmed_arrival = None       # stale arrival must not carry into the next leg
-                self.last_sign_arrow = None
-                self.last_assignment_wait_time = None
+        if text in ('OK', 'PARK'):
+            if self.mission_phase == MissionPhase.PARK:
+                self.node.get_logger().info("Parking confirmed — run complete.")
+                self.state = MissionState.EXIT
+                self.hold_position = True   # mission fully complete
+            else:
+                # Last delivery verified: no more targets, head for the bonus.
+                self.node.get_logger().info(
+                    "All deliveries complete. Heading to parking zone.")
+                self.mission_phase = MissionPhase.PARK
+                self.state = MissionState.EXIT
+                self._start_new_leg()
+            return
 
-                if new_assignment == 'park':
-                    self.mission_phase = MissionPhase.PARK
-                    self.state = MissionState.EXIT
-                    self.hold_position = False
-                    self.node.get_logger().info(
-                        "All deliveries complete. Heading to parking zone.")
-
-                elif new_assignment in {'x', 'y', 'z'}:
-                    # Hospital assignment — switch to HOSPITAL phase.
-                    self.current_hospital_target = new_assignment
-                    self.mission_phase = MissionPhase.HOSPITAL
-                    self.state = MissionState.SEEKING
-                    self.hold_position = False
-                    self.node.get_logger().info(
-                        f"Hospital target '{new_assignment}'. Heading there now.")
-
-                elif new_assignment in {'a', 'b', 'c'}:
-                    # Next patient assignment — switch to PATIENT phase.
-                    self.current_patient_target = new_assignment
-                    self.current_hospital_target = None
-                    self.mission_phase = MissionPhase.PATIENT
-                    self.state = MissionState.SEEKING
-                    self.hold_position = False
-                    self.node.get_logger().info(
-                        f"Next patient target '{new_assignment}'. Heading there now.")
-
-                else:
-                    self.node.get_logger().warn(
-                        f"Unknown server assignment '{new_assignment}'. Ignoring.")
+        if text in HOSPITAL_LETTERS:
+            self.current_hospital_target = text
+            self.mission_phase = MissionPhase.HOSPITAL
+            self.state = MissionState.SEEKING
+            self._start_new_leg()
+            self.node.get_logger().info(
+                f"Hospital target '{text}'. Heading there now.")
+        elif text in PATIENT_LETTERS:
+            self.current_patient_target = text
+            self.current_hospital_target = None
+            self.mission_phase = MissionPhase.PATIENT
+            self.state = MissionState.SEEKING
+            self._start_new_leg()
+            self.node.get_logger().info(
+                f"Next patient target '{text}'. Heading there now.")
+        else:
+            self.node.get_logger().warn(
+                f"Unknown server assignment '{text}'. Ignoring.")
 
 
     def on_sign_board(self, raw_data: str) -> None:
@@ -754,8 +819,12 @@ class LineFollower(Node):
         self.declare_parameter('curve_speed_k_breakpoints', [0.0, 0.3, 1.0, 2.0, 4.0])
         self.declare_parameter('curve_speed_v_fractions', [1.0, 0.6, 0.4, 0.3, 0.15])
         self.declare_parameter('qr_thresh', 1)
-        self.declare_parameter('ack_timeout_sec', 2.0)
+        # Spec: no server quick-ack -> resend at 1 s intervals, at least 5 messages.
+        self.declare_parameter('ack_timeout_sec', 1.0)
         self.declare_parameter('waiting_assignment_timeout_sec', 15.0)
+        # Forward nudge after the server answers INVALID (spec: move further
+        # into the zone, then re-send the letter with a new uid).
+        self.declare_parameter('mission_creep_sec', 1.5)
 
         # ---- APF Parameters ----
         self.declare_parameter('apf_k_rep',           0.50)
@@ -790,7 +859,7 @@ class LineFollower(Node):
         # while the midpoint is still ahead (further back), negative = let it
         # drift behind perpendicular first (further forward).
         self.declare_parameter('zone_center_stop',       True)
-        self.declare_parameter('zone_center_offset_deg', 0.0)
+        self.declare_parameter('zone_center_offset_deg', 8.0)
         self.declare_parameter('zone_backstop_sec',   5.0)   # s after the QR vanishes before the camera-only backstop stops us
         self.declare_parameter('zone_hold_sec',       3.0)   # s to sit still in the zone
         self.declare_parameter('zone_cooldown_sec',   25.0)  # s before the same building can re-trigger
@@ -1281,6 +1350,11 @@ class LineFollower(Node):
                 self.target_speed = min(
                     self.target_speed,
                     float(self.get_parameter('zone_creep_speed').value))
+
+        # INVALID recovery: force a creep so the rover nudges deeper into the
+        # zone before the retry — overrides the zone HOLD zeroing above.
+        if self.mission_manager.state == MissionState.INVALID_CREEP:
+            self.target_speed = float(self.get_parameter('zone_creep_speed').value)
 
         # Override speed/turn based on mission state — these take priority over trajectory.
         if self.mission_manager.hold_position:
