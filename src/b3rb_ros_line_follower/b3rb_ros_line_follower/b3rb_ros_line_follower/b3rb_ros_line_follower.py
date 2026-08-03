@@ -41,7 +41,7 @@ PI = math.pi
 # Gazebo joint limits of velocity=1000/effort=1000) clamps it to 1.0, so the top
 # speed is set purely by max_speed below.
 SPEED_MIN = 0.0
-SPEED_MAX = 1.7
+SPEED_MAX = 1.5
 TURN_MIN  = -1.0
 TURN_MAX  =  1.0
 
@@ -519,7 +519,6 @@ class MissionManager:
                 f'[MISSION] board has no entry for {self.target_letter}: {text}')
             return
         self.node.publisher_turn_intent.publish(String(data=intent))
-        self.node.last_turn_intent = intent   # steers stuck-recovery toward the branch
         self.node.get_logger().info(
             f'[MISSION] sign says {self.target_letter}={code} -> turn {intent}')
 
@@ -705,36 +704,23 @@ class LineFollower(Node):
         self.declare_parameter('wheelbase',        0.225)
         self.declare_parameter('max_steer_angle',  0.5)
         self.declare_parameter('max_steer_rate',   8.0)
-        # stanley_k holds CTE authority constant at the higher speed: the CTE term
-        # is atan2(k_e*cte, k_soft + v), so the denominator goes 1.0+1.0 -> 1.0+1.7
-        # and k_e must rise from the 1.0 m/s baseline 0.15 by the same 2.7/2.0 ratio.
-        self.declare_parameter('stanley_k',        0.20)  # Stanley CTE gain
+        # stanley_k raised 0.15 -> 0.19 to hold CTE authority constant at the higher
+        # speed: the CTE term is atan2(k_e*cte, k_soft + v), so the denominator goes
+        # 1.0+1.0 -> 1.0+1.5 and k_e must rise by the same 2.5/2.0 ratio.
+        self.declare_parameter('stanley_k',        0.19)  # Stanley CTE gain
         self.declare_parameter('stanley_k_soft',   1.0)   # Softening constant (m/s)
-        # Feed-forward steers into curves before CTE builds; yaw damping resists
-        # yaw rate the path doesn't call for.  Together they kill the left-right
-        # ringing on turn exit that pure P-on-CTE produces.
-        self.declare_parameter('stanley_k_ff',     0.50)  # Curvature feed-forward gain
-        self.declare_parameter('stanley_kd_yaw',   0.15)  # Yaw-rate damping gain (0 = disabled)
-        self.declare_parameter('min_speed',        0.7)
-        self.declare_parameter('max_speed',        1.70)  # m/s — straights only; see SPEED_MAX note
-        # Speed tiers: 1.7 on open straights, capped to 1.5 the moment a turn
-        # window / junction is active (missed turns were entered too fast), and
-        # 1.3 while approaching a building zone (see zone_creep_speed).
-        self.declare_parameter('max_speed_turn',   1.50)  # m/s cap while at_intersection
-        # Steering boost applied only while a turn window / junction is active:
-        # scales the commanded turn so the wheels use more of their range at
-        # junctions without raising the straight-line loop gain (which would
-        # bring back the oscillation kd_yaw just removed).
-        self.declare_parameter('turn_steer_boost', 1.30)
+        self.declare_parameter('stanley_k_ff',     0.0)   # Curvature feed-forward gain
+        self.declare_parameter('stanley_kd_yaw',   0.0)   # Yaw-rate damping gain (0 = disabled)
+        self.declare_parameter('min_speed',        0.5)
+        self.declare_parameter('max_speed',        1.50)  # m/s — see SPEED_MAX note
         self.declare_parameter('a_lat_max',        2.5)   # Cornering lateral-accel budget (m/s^2)
         self.declare_parameter('lookahead_min',    0.15)
-        # lookahead = lookahead_min + lookahead_gain * speed.  Gain follows max_speed
-        # so preview TIME stays at the original ~0.35 s rather than shrinking as the
-        # top speed rises (0.26 at 1.7 m/s).  Capped in practice by the path end at
-        # SAMPLE_D[-1].
-        self.declare_parameter('lookahead_gain',   0.26)
+        # lookahead = lookahead_min + lookahead_gain * speed.  Gain raised 0.20 -> 0.25
+        # so preview TIME stays at the original ~0.35 s rather than shrinking to
+        # 0.30 s at 1.5 m/s.  Capped in practice by the path end at SAMPLE_D[-1].
+        self.declare_parameter('lookahead_gain',   0.25)
         self.declare_parameter('ema_alpha',        1.00)  # Trajectory EMA (1.0 = passthrough; edge_vectors already applies EMA)
-        self.declare_parameter('timeout_ms',       130)   # 0.221 m of blind travel at 1.7 m/s (150 ms would be 0.26 m)
+        self.declare_parameter('timeout_ms',       150)   # 0.225 m of blind travel at 1.5 m/s (200 ms would be 0.30 m)
         # Boundary protection: CTE (m) at which speed reduction starts / reaches zero
         self.declare_parameter('cte_brake_start',  0.12)  # ~10% of half-lane
         self.declare_parameter('cte_brake_full',   0.30)  # 50% of half-lane -> full stop
@@ -752,7 +738,7 @@ class LineFollower(Node):
         # The QR supplies identity and side only.  Distance comes from the LIDAR,
         # judged against the road edge that edge_vectors measures live.
         self.declare_parameter('zone_stop_enable',    True)
-        self.declare_parameter('zone_creep_speed',    1.30)  # m/s cap while approaching an identified building zone
+        self.declare_parameter('zone_creep_speed',    0.55)  # m/s once a building is identified
         self.declare_parameter('zone_width_tol',      0.05)  # m tolerance on "lidar range == road width"
         # The sector must be wide enough to see the WHOLE building face at road
         # width, or the centring test below saturates on long buildings.  With
@@ -767,11 +753,8 @@ class LineFollower(Node):
         # while the midpoint is still ahead (further back), negative = let it
         # drift behind perpendicular first (further forward).
         self.declare_parameter('zone_center_stop',       True)
-        # At the 1.3 m/s approach speed the rover covers ~0.3 m between "wall
-        # centred" and actually standing still, so trigger while the midpoint is
-        # still ahead: atan(0.3 m / ~1.2 m road width) ~ 12 deg of lead.
-        self.declare_parameter('zone_center_offset_deg', 12.0)
-        self.declare_parameter('zone_backstop_sec',   2.5)   # s after the QR vanishes before the camera-only backstop stops us; scaled down with the faster zone approach so it doesn't fire half a building too late
+        self.declare_parameter('zone_center_offset_deg', 0.0)
+        self.declare_parameter('zone_backstop_sec',   5.0)   # s after the QR vanishes before the camera-only backstop stops us
         self.declare_parameter('zone_hold_sec',       3.0)   # s to sit still in the zone
         self.declare_parameter('zone_cooldown_sec',   25.0)  # s before the same building can re-trigger
         self.declare_parameter('zone_max_approach_sec', 12.0)  # give up if arrival never confirms
@@ -939,16 +922,13 @@ class LineFollower(Node):
         # ---- Stuck-recovery state ----
         # Triggered when the rover stops unintentionally (speed <= 0) for more
         # than STUCK_TIMEOUT_SEC seconds: reverse, then turn-and-drive forward.
-        self.STUCK_TIMEOUT_SEC  = 5.5   # seconds before recovery kicks in
+        self.STUCK_TIMEOUT_SEC  = 5.0   # seconds before recovery kicks in
         self.REVERSE_DURATION   = 1.0   # seconds to reverse
         self.TURN_DURATION      = 1.0   # seconds to turn-and-drive forward
         self._stuck_since       = None  # when the rover first stopped
         self._recovery_phase    = 0     # 0=normal, 1=reversing, 2=turning-forward
         self._recovery_start    = None
-        # +1 = left, -1 = right (Joy axes[3] positive is left steer).  Follows
-        # the last sign-board turn intent when one is known, else alternates.
-        self._recovery_turn_dir = 1.0
-        self.last_turn_intent   = None  # 'left' / 'right' / 'straight' from the sign board
+        self._recovery_turn_dir = 1.0   # +1 = right, -1 = left (alternates each recovery)
 
         # 50 Hz drive timer — at 1.5 m/s a 20 Hz loop only updates steering every
         # 7.5 cm of travel; 50 Hz brings that down to ~3 cm.
@@ -1275,16 +1255,8 @@ class LineFollower(Node):
                         self._recovery_phase = 1
                         self._recovery_start = now
                         self._stuck_since = None
-                        # Turn toward the last sign-board intent — if the rover
-                        # stalled at a junction, recovering into the commanded
-                        # branch is the move that unsticks AND keeps the route.
-                        # No known intent (or 'straight'): alternate as before.
-                        if self.last_turn_intent == 'left':
-                            self._recovery_turn_dir = 1.0
-                        elif self.last_turn_intent == 'right':
-                            self._recovery_turn_dir = -1.0
-                        else:
-                            self._recovery_turn_dir *= -1.0
+                        # Alternate turn direction each recovery attempt.
+                        self._recovery_turn_dir *= -1.0
             else:
                 # Moving normally — reset stuck timer.
                 self._stuck_since = None
@@ -1301,7 +1273,7 @@ class LineFollower(Node):
                 # Transition to phase 2 (turn + forward).
                 self.get_logger().info(
                     f"[RECOVERY] Reverse done — turning "
-                    f"{'left' if self._recovery_turn_dir > 0 else 'right'} and moving forward.")
+                    f"{'right' if self._recovery_turn_dir > 0 else 'left'} and moving forward.")
                 self._recovery_phase = 2
                 self._recovery_start = now
 
@@ -1432,14 +1404,13 @@ class LineFollower(Node):
         lookahead_gain = self.get_parameter('lookahead_gain').value
 
         # First pass: rough kappa using previous cycle's speed.
-        # Also sample a preview point 0.20 m further ahead to catch curvature
+        # Also sample a preview point 0.10 m further ahead to catch curvature
         # that is approaching but hasn't reached the nominal lookahead yet.
-        # Using max(kappa_rough, kappa_preview) triggers speed reduction early —
-        # at 1.7 m/s each camera frame covers more ground, so the preview must
-        # reach further for braking to still start before the rover is in the turn.
+        # Using max(kappa_rough, kappa_preview) triggers speed reduction ~1 frame
+        # earlier — enough to start braking before the rover is already in the turn.
         rough_lookahead = lookahead_min + lookahead_gain * self.target_speed
         _, _, kappa_rough,   _ = self.traj_follower.get_lookahead(rough_lookahead)
-        _, _, kappa_preview, _ = self.traj_follower.get_lookahead(rough_lookahead + 0.20)
+        _, _, kappa_preview, _ = self.traj_follower.get_lookahead(rough_lookahead + 0.10)
         kappa_for_speed = kappa_rough if abs(kappa_rough) >= abs(kappa_preview) else kappa_preview
 
         # 4. Curvature-based + confidence-gated + CTE-boundary-protected speed
@@ -1447,14 +1418,6 @@ class LineFollower(Node):
         self.target_speed = self.speed_controller.compute_speed(
             kappa_for_speed, self.lane_confidence, cte=cte,
             at_intersection=self.at_intersection)
-
-        # Speed tier 2: a turn window / junction is active — full straight-line
-        # speed enters the branch too fast to make the turn, so cap it here.
-        # min_speed still applies underneath (the cap is above it).
-        if self.at_intersection:
-            self.target_speed = min(
-                self.target_speed,
-                float(self.get_parameter('max_speed_turn').value))
 
         # Second pass: final lookahead with this cycle's commanded speed.
         # Adaptive lookahead: shorten when APF detects a nearby obstacle so
@@ -1470,12 +1433,6 @@ class LineFollower(Node):
         self.target_turn = self.stanley.compute_steering(
             heading, cte, self.target_speed, dt,
             kappa=kappa, omega_meas=self.omega_meas)
-
-        # Sharper steering inside a turn window only — straights keep the
-        # damped nominal gain.
-        if self.at_intersection:
-            boost = float(self.get_parameter('turn_steer_boost').value)
-            self.target_turn = max(TURN_MIN, min(TURN_MAX, self.target_turn * boost))
 
         # 5.5. APF fusion — blend repulsive correction additively with Stanley turn.
         #      Stanley handles lane-following; APF nudges the rover away from obstacles.
@@ -1590,7 +1547,6 @@ class LineFollower(Node):
         for word in ('left', 'right', 'straight'):
             if word in sign_text:
                 self.publisher_turn_intent.publish(String(data=word))
-                self.last_turn_intent = word
                 break
 
 

@@ -33,14 +33,19 @@ def generate_launch_description():
         output='screen'
     )
 
+    delayed_edge_vectors = TimerAction(
+        period=3.0,
+        actions=[edge_vector_node]
+    )
+
     delayed_line_follower = TimerAction(
-        period=5.0,
+        period=8.0,
         actions=[line_follower_node]
     )
 
     return LaunchDescription([
-        edge_vector_node,
         object_recog_node,
         qr_detector_node,
+        delayed_edge_vectors,
         delayed_line_follower
     ])

@@ -719,7 +719,7 @@ class LineFollower(Node):
         self.declare_parameter('stanley_k_ff',     0.20)   # reduced from 0.55 — feedforward was amplifying noisy curvature estimates directly into large steering swings (weaving)
         self.declare_parameter('stanley_kd_yaw',   0.35)   # raised from 0.0 — derivative yaw damping eliminates low frequency weaving / oscillation around the path
         self.declare_parameter('min_speed',        0.50)   # was 0.35 — raised floor (tight curves/low-conf frames run faster)
-        self.declare_parameter('max_speed',        1.30)   # already the hard ceiling (maps 1:1 to joy axis) — cannot raise further
+        self.declare_parameter('max_speed',        1.60)   # already the hard ceiling (maps 1:1 to joy axis) — cannot raise further
         self.declare_parameter('lookahead_min',    0.18)   # reduced to 0.18 — shorter lookahead prevents corner-cutting across sharp turns
         self.declare_parameter('lookahead_gain',   0.08)   # reduced to 0.08 — shorter speed-dependent preview prevents cutting inside of bends
         self.declare_parameter('ema_alpha',        0.65)  # raised from 0.55 — faster Bezier tracking reduces path lag that causes low frequency oscillation
@@ -748,13 +748,13 @@ class LineFollower(Node):
         self.declare_parameter('waiting_assignment_timeout_sec', 15.0)
 
         # ---- APF Parameters ----
-        self.declare_parameter('apf_k_rep',           0.50)
-        self.declare_parameter('apf_d_max',           1.20)
-        # Raised from 0.40: hospitals are surrounded by cones that sit just
-        # outside the old range; the rover needs to see them sooner to react.
-        self.declare_parameter('apf_d_max_intersect', 0.80)
-        self.declare_parameter('apf_angle_min_deg',  -120.0)
-        self.declare_parameter('apf_angle_max_deg',   120.0)
+        self.declare_parameter('apf_k_rep',           0.20)
+        self.declare_parameter('apf_d_max',           0.60)
+        # Set to 0.30: hospitals are surrounded by cones; 0.30 m gives enough
+        # warning without triggering false avoidance while turning at junctions.
+        self.declare_parameter('apf_d_max_intersect', 0.30)
+        self.declare_parameter('apf_angle_min_deg',   -90.0)
+        self.declare_parameter('apf_angle_max_deg',    90.0)
         # Raised from 0.0: steering correction was completely dead — enabling
         # it lets the rover steer away from cones instead of only slowing.
         self.declare_parameter('apf_steer_weight',    0.12)  # reduced by 70% from 0.40
@@ -892,10 +892,13 @@ class LineFollower(Node):
         self.current_x          = 0.0
         self.current_y          = 0.0
 
-        # 20 Hz drive timer
-        self.control_timer = self.create_timer(0.05, self.publish_drive_commands)
+        # 100 Hz drive timer — finer steer-rate granularity and lower latency at speed
+        self.declare_parameter('control_frequency', 100.0)
+        control_freq = float(self.get_parameter('control_frequency').value)
+        timer_period = 1.0 / control_freq if control_freq > 0 else 0.01
+        self.control_timer = self.create_timer(timer_period, self.publish_drive_commands)
         self.get_logger().info(
-            f"LineFollower ready – wheelbase={self.get_parameter('wheelbase').value:.4f} m")
+            f"LineFollower ready – wheelbase={self.get_parameter('wheelbase').value:.4f} m, control_freq={control_freq} Hz")
 
     def _check_watchdogs(self, now: rclpy.time.Time) -> None:
         """Check for stale inputs and apply safe fallbacks."""
@@ -1015,7 +1018,9 @@ class LineFollower(Node):
         self._run_stuck_recovery(now)
 
         self._drive_log_counter += 1
-        if self._drive_log_counter >= 20:
+        control_freq = float(self.get_parameter('control_frequency').value)
+        log_interval = max(1, int(round(control_freq)))
+        if self._drive_log_counter >= log_interval:
             self._drive_log_counter = 0
             self.get_logger().info(
                 f"[DRIVE] state={self.mission_manager.state.name}, "
