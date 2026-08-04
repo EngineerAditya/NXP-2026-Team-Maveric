@@ -883,7 +883,8 @@ class LineFollower(Node):
         # judged against the road edge that edge_vectors measures live.
         self.declare_parameter('zone_stop_enable',    True)
         self.declare_parameter('zone_creep_speed',    1.0)  # m/s once a building is identified
-        self.declare_parameter('zone_width_tol',      0.05)  # m tolerance on "lidar range == road width"
+        self.declare_parameter('zone_default_road_width', 0.75) # default fallback road width (m)
+        self.declare_parameter('zone_width_tol',      0.30)  # m tolerance on "lidar range == road width"
         # The sector must be wide enough to see the WHOLE building face at road
         # width, or the centring test below saturates on long buildings.  With
         # centring on, a wide sector no longer causes early stops — the midpoint
@@ -897,7 +898,7 @@ class LineFollower(Node):
         # while the midpoint is still ahead (further back), negative = let it
         # drift behind perpendicular first (further forward).
         self.declare_parameter('zone_center_stop',       True)
-        self.declare_parameter('zone_center_offset_deg', 8.0)
+        self.declare_parameter('zone_center_offset_deg', 5.0)
         self.declare_parameter('zone_backstop_sec',   5.0)   # s after the QR vanishes before the camera-only backstop stops us
         self.declare_parameter('zone_hold_sec',       3.0)   # s to sit still in the zone
         self.declare_parameter('zone_cooldown_sec',   25.0)  # s before the same building can re-trigger
@@ -1175,7 +1176,7 @@ class LineFollower(Node):
             a = scan.angle_min + i * scan.angle_increment
             a = math.atan2(math.sin(a - centre), math.cos(a - centre))
             if abs(a) <= half:
-                hits.append(r)
+                hits.append(r * math.cos(a))
         n = int(self.get_parameter('zone_min_rays').value)
         if len(hits) < n:
             return None
@@ -1276,7 +1277,8 @@ class LineFollower(Node):
         # nothing here depends on the map, on a coordinate, or on how big the QR
         # is printed.
         lateral = self._side_obstacle_distance(self.zone_side)
-        width = self.lane_width_m
+        width = self.lane_width_m if self.lane_width_m is not None else float(
+            self.get_parameter('zone_default_road_width').value)
         reason = None
 
         is_hospital = bool(self.zone_target and self.zone_target.startswith('HOSPITAL'))
