@@ -282,7 +282,7 @@ class SpeedController:
         
         if curve_speed_k is None or curve_speed_v is None:
             self.curve_speed_map = [
-                (0.00, 1.00), (0.30, 0.50), (1.00, 0.325), (2.00, 0.225), (4.00, 0.10)
+                (0.00, 1.00), (0.30, 0.60), (1.00, 0.45), (2.00, 0.35), (4.00, 0.20)
             ]
         else:
             self.curve_speed_map = list(zip(curve_speed_k, curve_speed_v))
@@ -843,8 +843,8 @@ class LineFollower(Node):
         self.declare_parameter('stanley_kd_yaw',   0.20)
         self.declare_parameter('min_speed',        0.60)
         self.declare_parameter('max_speed',        1.70)
-        self.declare_parameter('lookahead_min',    0.15)
-        self.declare_parameter('lookahead_gain',   0.20)
+        self.declare_parameter('lookahead_min',    0.32)
+        self.declare_parameter('lookahead_gain',   0.25)
         self.declare_parameter('ema_alpha',        1.00)
         self.declare_parameter('timeout_ms',       200)
         self.declare_parameter('cte_brake_start',  0.12)
@@ -852,10 +852,10 @@ class LineFollower(Node):
         # Arc-length horizon over which upcoming curvature can trigger braking.
         self.declare_parameter('curve_preview_dist', 1.40)
         # Speed ceiling while a turn window (/intersection_detected) is active.
-        self.declare_parameter('turn_speed_cap',   1.00)
+        self.declare_parameter('turn_speed_cap',   1.40)
         
         self.declare_parameter('curve_speed_k_breakpoints', [0.0, 0.3, 1.0, 2.0, 4.0])
-        self.declare_parameter('curve_speed_v_fractions', [1.0, 0.6, 0.4, 0.3, 0.15])
+        self.declare_parameter('curve_speed_v_fractions', [1.0, 0.78, 0.60, 0.48, 0.30])
         self.declare_parameter('qr_thresh', 1)
         # Spec: no server quick-ack -> resend at 1 s intervals, at least 5 messages.
         self.declare_parameter('ack_timeout_sec', 1.0)
@@ -865,14 +865,14 @@ class LineFollower(Node):
         self.declare_parameter('mission_creep_sec', 1.5)
 
         # ---- APF Parameters ----
-        self.declare_parameter('apf_k_rep',           0.50)
-        self.declare_parameter('apf_d_max',           1.20)
-        self.declare_parameter('apf_d_max_intersect', 0.40)
+        self.declare_parameter('apf_k_rep',           0.35)
+        self.declare_parameter('apf_d_max',           0.80)
+        self.declare_parameter('apf_d_max_intersect', 0.50)
         self.declare_parameter('apf_angle_min_deg',  -120.0)
         self.declare_parameter('apf_angle_max_deg',   120.0)
-        self.declare_parameter('apf_steer_weight',    0.0)
-        self.declare_parameter('apf_speed_penalty',   0.10)
-        self.declare_parameter('apf_rep_threshold',   0.50)
+        self.declare_parameter('apf_steer_weight',    0.10)
+        self.declare_parameter('apf_speed_penalty',   0.30)
+        self.declare_parameter('apf_rep_threshold',   0.40)
         self.declare_parameter('apf_min_dist',        0.05)
 
         # ---- Zone-stop Parameters ----
@@ -1593,9 +1593,15 @@ class LineFollower(Node):
                 self.target_turn + apf_steer_weight * self.apf_raw_correction))
             rep_frac = min(1.0, self.apf_rep_magnitude / max(apf_rep_threshold, 1e-4))
             speed_scale = max(0.0, 1.0 - apf_speed_penalty * rep_frac)
-            self.target_speed = max(
-                self.speed_controller.min_speed,
-                self.target_speed * speed_scale)
+            self.target_speed = max(0.0, self.target_speed * speed_scale)
+
+        # Emergency braking / speed scaling for close frontal obstacles
+        front_d = self.mission_manager.front_distance
+        if front_d < 0.40:
+            self.target_speed = 0.0
+        elif front_d < 0.80:
+            brake_factor = (front_d - 0.40) / (0.80 - 0.40)
+            self.target_speed *= max(0.0, brake_factor)
 
         self.pub_curvature.publish(Float32(data=float(kappa)))
         self.pub_speed.publish(Float32(data=float(self.target_speed)))
@@ -1636,7 +1642,7 @@ class LineFollower(Node):
 
         ranges = np.array(message.ranges)
         angles = message.angle_min + np.arange(len(ranges)) * message.angle_increment
-        front_mask = (np.abs(angles) <= 0.087) & np.isfinite(ranges) & (ranges > 0.05)
+        front_mask = (np.abs(angles) <= math.radians(22.5)) & np.isfinite(ranges) & (ranges > 0.05)
         if np.any(front_mask):
             self.mission_manager.front_distance = float(np.min(ranges[front_mask]))
         else:

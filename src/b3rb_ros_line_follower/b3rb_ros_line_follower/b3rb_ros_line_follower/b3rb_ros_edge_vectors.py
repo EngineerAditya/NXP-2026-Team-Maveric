@@ -93,7 +93,8 @@ class EdgeVectorsPublisher(Node):
         self.declare_parameter('intersection_confirm', 3)  # consecutive open-road frames before the intersection flag latches; each frame of hysteresis is ~10-17 cm at 1.7 m/s
         self.declare_parameter('default_turn_intent', 'straight')  # branch preference at junctions until /turn_intent overrides it
         self.turn_intent = self.get_parameter('default_turn_intent').value
-        self.declare_parameter('intersection_bias_frac', 0.32)  # how far off-center (0-0.5) to pull the corridor walk in open rows; 0.5 = hug a wall
+        self.declare_parameter('intersection_bias_frac', 0.12)  # how far off-center (0-0.5) to pull the corridor walk in open rows
+        self.declare_parameter('intersection_turn_offset', 0.04) # lateral sample shift (m) into turn branch at junctions
         self.declare_parameter('open_row_streak_min', 2)        # consecutive open rows required before the bias engages, walking upward
         # Roof-shadow detector.  A hospital's overhanging roof throws a band of
         # shade across the road; the zone stop uses its distance as a stop cue.
@@ -395,10 +396,11 @@ class EdgeVectorsPublisher(Node):
             L = self._L_of_bx(x_bev)
             # Optional lateral bias toward the commanded branch at a junction.
             if result['intersection']:
+                turn_off = float(self.get_parameter('intersection_turn_offset').value)
                 if self.turn_intent == 'left':
-                    L += 0.20
+                    L += turn_off
                 elif self.turn_intent == 'right':
-                    L -= 0.20
+                    L -= turn_off
             dxdby = 2.0 * a * by + b
             if i == 0 and near_slope is not None:      # use the local slope for the near heading
                 dxdby = near_slope
