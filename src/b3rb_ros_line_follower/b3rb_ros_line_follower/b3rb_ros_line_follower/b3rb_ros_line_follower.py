@@ -204,6 +204,24 @@ class TrajectoryFollower:
         _, _, kappa, _ = self.get_lookahead(lookahead_dist)
         return kappa
 
+    def max_abs_curvature(self, upto_dist: float) -> float:
+        """Max |curvature| over the sampled path up to `upto_dist` arc length.
+
+        Braking distance at 1.7 m/s is well over a metre, so the speed
+        controller must see a turn long before the near-field sample does —
+        otherwise it surges mid-turn whenever the local curvature momentarily
+        reads straight, which is exactly the surge/brake shake.
+        """
+        if not self.curvatures:
+            return 0.0
+        k_max = 0.0
+        for arc, k in zip(self.arc_lengths, self.curvatures):
+            if arc > upto_dist:
+                break
+            if abs(k) > k_max:
+                k_max = abs(k)
+        return k_max
+
 
 class StanleyController:
     """
@@ -309,7 +327,10 @@ class SpeedController:
         if conf_frac <= 0.0:
             return 0.0
 
-        effective_cte_frac = 1.0 if at_intersection else cte_frac
+        # In a turn window the lateral offset is deliberate, so the CTE brake
+        # is relaxed — but only halfway: fully bypassing it lets the wheels
+        # ride over the border line at speed.
+        effective_cte_frac = max(cte_frac, 0.5) if at_intersection else cte_frac
         speed = self.max_speed * min(spd_frac, conf_frac, effective_cte_frac)
         return float(max(self.min_speed, min(self.max_speed, speed)))
 
@@ -388,6 +409,7 @@ class MissionManager:
         self.qr_thresh = self.node.get_parameter('qr_thresh').value
 
         self.last_sign_arrow: Optional[str] = None
+        self.last_sign_map: Optional[Dict[str, str]] = None   # board that produced the lock
 
         # OUR uid counter: a NEW uid per new arrival message; retries of an
         # unacked arrival reuse it.  Starts at 10 so the first arrival is 11.
@@ -632,6 +654,8 @@ class MissionManager:
         self.qr_consecutive_count = 0
         self.confirmed_arrival = None       # stale arrival must not carry into the next leg
         self.last_sign_arrow = None
+        self.last_sign_map = None
+        self.node.last_turn_intent = 'straight'   # last leg's direction must not steer this leg's recovery
         self.last_assignment_wait_time = None
         self.hold_position = False
 
@@ -752,8 +776,21 @@ class MissionManager:
         if self.state not in (MissionState.SEEKING, MissionState.EXIT):
             return
 
+        sign_map = {}
+        for tok in raw_data.split():
+            parts = tok.split('=')
+            if len(parts) == 2:
+                sign_map[parts[0]] = parts[1]
+        if not sign_map:
+            return
+
         if self.last_sign_arrow is not None:
-            return  # Locked on to the first valid direction for this leg
+            if sign_map == self.last_sign_map:
+                return  # same board re-read — stay locked for this junction
+            # A different letter->arrow map is a NEW gantry: the locked
+            # junction is behind us even if the post-turn reset has not fired
+            # yet, so release the lock and read this board.
+            self.last_sign_arrow = None
 
         # Select the sign letter based on current mission phase.
         if self.mission_phase == MissionPhase.PATIENT:
@@ -766,12 +803,6 @@ class MissionManager:
         if not active_target:
             return
 
-        sign_map = {}
-        for tok in raw_data.split():
-            parts = tok.split('=')
-            if len(parts) == 2:
-                sign_map[parts[0]] = parts[1]
-
         code = sign_map.get(active_target.upper())
         if code is None:
             self.node.get_logger().debug(
@@ -783,7 +814,10 @@ class MissionManager:
         arrow = ARROW_MAP[code]
         self.node.pending_turn_reset = False
         self.node.publisher_turn_intent.publish(String(data=arrow))
+        if arrow in ('left', 'right'):
+            self.node.last_turn_intent = arrow   # stuck-recovery steers this way
         self.last_sign_arrow = arrow
+        self.last_sign_map = sign_map
         self.node.get_logger().info(
             f"[SIGN] Locked '{arrow}' for target '{active_target.upper()}'")
 
@@ -802,7 +836,7 @@ class LineFollower(Node):
         # ---- ROS Parameters ----
         self.declare_parameter('wheelbase',        0.225)
         self.declare_parameter('max_steer_angle',  0.50)
-        self.declare_parameter('max_steer_rate',   6.00)
+        self.declare_parameter('max_steer_rate',   2.50)  # full-range in ~0.8 s; 6.0 was the visible steering jerk
         self.declare_parameter('stanley_k',        0.25)
         self.declare_parameter('stanley_k_soft',   0.80)
         self.declare_parameter('stanley_k_ff',     0.00)
@@ -815,6 +849,10 @@ class LineFollower(Node):
         self.declare_parameter('timeout_ms',       200)
         self.declare_parameter('cte_brake_start',  0.12)
         self.declare_parameter('cte_brake_full',   0.30)
+        # Arc-length horizon over which upcoming curvature can trigger braking.
+        self.declare_parameter('curve_preview_dist', 1.40)
+        # Speed ceiling while a turn window (/intersection_detected) is active.
+        self.declare_parameter('turn_speed_cap',   1.00)
         
         self.declare_parameter('curve_speed_k_breakpoints', [0.0, 0.3, 1.0, 2.0, 4.0])
         self.declare_parameter('curve_speed_v_fractions', [1.0, 0.6, 0.4, 0.3, 0.15])
@@ -890,8 +928,10 @@ class LineFollower(Node):
         self.subscription_lidar = self.create_subscription(
             LaserScan, '/scan',
             self.lidar_callback, QOS_PROFILE_DEFAULT)
+        # Cerebri publishes odometry here; nothing publishes plain /odom in
+        # this stack, which left omega_meas at 0 and disabled the yaw damping.
         self.subscription_odom = self.create_subscription(
-            Odometry, '/odom',
+            Odometry, '/cerebri/out/odometry',
             self.odom_callback, QOS_PROFILE_DEFAULT)
         self.subscription_server = self.create_subscription(
             ServerCommunication, '/ServerCommunication',
@@ -1009,8 +1049,27 @@ class LineFollower(Node):
         self.lane_width_m  = None      # measured road width - the lidar stop reference
         self.shadow_distance = None    # m to a shadow band across the road, None if none
 
-        # 20 Hz drive timer
-        self.control_timer = self.create_timer(0.05, self.publish_drive_commands)
+        # ---- Stuck-recovery state ----
+        # Triggered when the rover stops unintentionally (commanded speed ~0
+        # in SEEKING/EXIT with no hold) for more than STUCK_TIMEOUT_SEC:
+        # reverse briefly, then turn-and-drive forward toward the last sign
+        # intent.  A changed viewpoint lets the corridor tracker re-acquire,
+        # breaking the confidence-zero freeze that otherwise lasts forever.
+        self.STUCK_TIMEOUT_SEC  = 5.0   # seconds stopped before recovery kicks in
+        self.REVERSE_DURATION   = 1.0   # seconds to reverse
+        self.TURN_DURATION      = 1.0   # seconds to turn-and-drive forward
+        self.REVERSE_SPEED      = 0.5   # m/s while backing up
+        self.RECOVERY_FWD_SPEED = 0.7   # m/s during the turn-forward phase
+        self._stuck_since       = None  # when the rover first stopped
+        self._recovery_phase    = 0     # 0=normal, 1=reversing, 2=turning-forward
+        self._recovery_start    = None
+        self._recovery_turn_dir = 0.0   # steering sign for phase 2
+        self._recovery_count    = 0
+        self.last_turn_intent   = 'straight'
+
+        # 50 Hz drive timer — at 1.5 m/s a 20 Hz loop only updates steering
+        # every 7.5 cm of travel; 50 Hz brings that down to ~3 cm.
+        self.control_timer = self.create_timer(0.02, self.publish_drive_commands)
         self.get_logger().info(
             f"LineFollower ready – wheelbase={self.get_parameter('wheelbase').value:.4f} m")
 
@@ -1300,6 +1359,71 @@ class LineFollower(Node):
             self.mission_manager.on_zone_reached(self.zone_target, now)
         return True
 
+    def _update_stuck_recovery(self, now: rclpy.time.Time) -> bool:
+        """Reverse-and-turn escape from unintended stops.
+
+        The confidence gate can freeze the rover with the border line filling
+        the camera's near view; a stationary camera never re-acquires, so the
+        stop is permanent without intervention.  Phase 1 backs straight up,
+        phase 2 drives forward steering toward the last sign-board intent.
+        Returns True while recovery owns speed/turn.
+        """
+        mm = self.mission_manager
+        t = now.nanoseconds / 1e9
+
+        if self._recovery_phase == 1:
+            if t - self._recovery_start >= self.REVERSE_DURATION:
+                self._recovery_phase = 2
+                self._recovery_start = t
+            else:
+                self.target_speed = -self.REVERSE_SPEED
+                self.target_turn = 0.0
+                return True
+        if self._recovery_phase == 2:
+            if t - self._recovery_start >= self.TURN_DURATION:
+                self.get_logger().info('[RECOVERY] done — resuming normal control.')
+                self._recovery_phase = 0
+                self._stuck_since = None
+                return False
+            self.target_speed = self.RECOVERY_FWD_SPEED
+            self.target_turn = self._recovery_turn_dir
+            return True
+
+        # Arm only on UNINTENDED stops: never while holding for the server, at
+        # a zone stop, waiting for an assignment, or during the INVALID creep —
+        # leaving a zone early is a codified penalty.
+        eligible = (
+            mm.state in (MissionState.SEEKING, MissionState.EXIT)
+            and not mm.hold_position
+            and self.zone_state != 'HOLD'
+        )
+        if not eligible or abs(self.target_speed) > 0.05:
+            self._stuck_since = None
+            return False
+        if self._stuck_since is None:
+            self._stuck_since = t
+            return False
+        if t - self._stuck_since >= self.STUCK_TIMEOUT_SEC:
+            self._recovery_count += 1
+            if self.last_turn_intent == 'left':
+                self._recovery_turn_dir = 1.0
+            elif self.last_turn_intent == 'right':
+                self._recovery_turn_dir = -1.0
+            else:
+                self._recovery_turn_dir = 1.0 if self.stanley.prev_turn >= 0.0 else -1.0
+            self.get_logger().warn(
+                f'[RECOVERY] #{self._recovery_count}: stopped '
+                f'{self.STUCK_TIMEOUT_SEC:.0f}s in {mm.state.name} — reversing '
+                f'{self.REVERSE_DURATION:.0f}s, then steering '
+                f'{"left" if self._recovery_turn_dir > 0 else "right"}.')
+            self._recovery_phase = 1
+            self._recovery_start = t
+            self._stuck_since = None
+            self.target_speed = -self.REVERSE_SPEED
+            self.target_turn = 0.0
+            return True
+        return False
+
     def _check_watchdogs(self, now: rclpy.time.Time) -> None:
         """Check for stale inputs and apply safe fallbacks."""
         timeout_sec = self.get_parameter('timeout_ms').value / 1000.0
@@ -1329,6 +1453,7 @@ class LineFollower(Node):
                 self.get_logger().info("Turn completed (3.0s after intersection exit) — clearing turn intent to 'straight' and resetting sign lock.")
                 self.publisher_turn_intent.publish(String(data='straight'))
                 self.mission_manager.last_sign_arrow = None
+                self.last_turn_intent = 'straight'   # consumed — don't let recovery replay it at the next junction
                 self.pending_turn_reset = False
 
         self._check_watchdogs(now)
@@ -1360,6 +1485,10 @@ class LineFollower(Node):
         if self.mission_manager.hold_position:
             self.target_speed = 0.0
             self.target_turn  = 0.0
+
+        # Stuck recovery runs last so it judges (and may override) the final
+        # commanded motion for this cycle.
+        self._update_stuck_recovery(now)
 
         self._drive_log_counter += 1
         if self._drive_log_counter >= 20:
@@ -1426,16 +1555,25 @@ class LineFollower(Node):
         lookahead_gain = self.get_parameter('lookahead_gain').value
 
         rough_lookahead = lookahead_min + lookahead_gain * self.target_speed
-        _, _, kappa_rough,   _ = self.traj_follower.get_lookahead(rough_lookahead)
-        _, _, kappa_preview, _ = self.traj_follower.get_lookahead(rough_lookahead + 0.10)
-        
-        # Note: Taking the max of abs(curvature) over two lookaheads is intentionally conservative.
-        # It guarantees we brake early for tighter upcoming curves, even if the near point is straight.
-        kappa_for_speed = kappa_rough if abs(kappa_rough) >= abs(kappa_preview) else kappa_preview
+        _, _, kappa_rough, _ = self.traj_follower.get_lookahead(rough_lookahead)
+
+        # Brake on the worst curvature over the whole preview window, not just
+        # a near-field sample: at 1.7 m/s a 0.5 m horizon gives ~0.3 s of
+        # warning, which is what caused the mid-turn surge/brake cycling.
+        kappa_window = self.traj_follower.max_abs_curvature(
+            self.get_parameter('curve_preview_dist').value)
+        kappa_for_speed = kappa_rough if abs(kappa_rough) >= kappa_window else kappa_window
 
         self.target_speed = self.speed_controller.compute_speed(
             kappa_for_speed, self.lane_confidence, cte=cte,
             at_intersection=self.at_intersection)
+
+        # Hard cap through the whole turn window: whatever the instantaneous
+        # curvature reads mid-turn, the speed cannot surge back to full.
+        if self.at_intersection:
+            self.target_speed = min(
+                self.target_speed,
+                float(self.get_parameter('turn_speed_cap').value))
 
         apf_rep_threshold = self.get_parameter('apf_rep_threshold').value
         if self.apf_rep_magnitude > apf_rep_threshold:

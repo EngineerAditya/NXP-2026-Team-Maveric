@@ -20,6 +20,33 @@ rclpy.node.Node = Node
 sys.modules["rclpy"] = rclpy
 sys.modules["rclpy.node"] = rclpy.node
 
+rclpy.qos = types.ModuleType("rclpy.qos")
+
+
+class _QosStub:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __getattr__(self, name):
+        return _QosStub()
+
+
+rclpy.qos.QoSProfile = _QosStub
+rclpy.qos.ReliabilityPolicy = _QosStub()
+rclpy.qos.DurabilityPolicy = _QosStub()
+rclpy.qos.HistoryPolicy = _QosStub()
+sys.modules["rclpy.qos"] = rclpy.qos
+
+rclpy.time = types.ModuleType("rclpy.time")
+
+
+class Time:
+    pass
+
+
+rclpy.time.Time = Time
+sys.modules["rclpy.time"] = rclpy.time
+
 sensor_msgs = types.ModuleType("sensor_msgs")
 sensor_msgs_msg = types.ModuleType("sensor_msgs.msg")
 
@@ -125,3 +152,29 @@ def test_turning_reduces_speed_enough_to_stay_on_track():
     speed = controller.compute_speed(curvature=0.25, confidence=1.00, cte=0.00, turn=0.60)
 
     assert speed < 0.70
+
+
+def test_intersection_keeps_partial_cte_brake():
+    """A large CTE must still cost speed inside a turn window (floor = 0.5)."""
+    controller = SpeedController(min_speed=0.10, max_speed=1.00,
+                                 cte_brake_start=0.12, cte_brake_full=0.30)
+
+    off_line = controller.compute_speed(curvature=0.0, confidence=1.0,
+                                        cte=0.40, at_intersection=True)
+    on_line = controller.compute_speed(curvature=0.0, confidence=1.0,
+                                       cte=0.00, at_intersection=True)
+
+    assert off_line <= 0.5 * on_line + 1e-9
+
+
+def test_preview_window_sees_far_curvature():
+    TrajectoryFollower = module.TrajectoryFollower
+    tf = TrajectoryFollower()
+    # Quadratic Bezier curving left: near-field almost straight, bend ahead.
+    tf.update_trajectory((0.0, 0.0), (1.0, 0.0), (1.5, 1.0))
+
+    near = abs(tf.curvature_at_lookahead(0.2))
+    windowed = tf.max_abs_curvature(1.4)
+
+    assert windowed >= near
+    assert windowed > 0.1

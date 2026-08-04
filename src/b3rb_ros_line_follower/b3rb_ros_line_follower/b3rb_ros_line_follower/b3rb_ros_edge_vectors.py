@@ -92,9 +92,9 @@ class EdgeVectorsPublisher(Node):
         self.declare_parameter('intersection_width_factor', 1.9)  # width-ratio junction threshold (reserved for tuning)
         self.declare_parameter('intersection_confirm', 3)  # consecutive open-road frames before the intersection flag latches; each frame of hysteresis is ~10-17 cm at 1.7 m/s
         self.declare_parameter('default_turn_intent', 'straight')  # branch preference at junctions until /turn_intent overrides it
-        self.declare_parameter('turn_hold_sec', 4.5)  # how long the branch bias stays active after the last sign-board decision; the window covers distance, so it shortens as speed rises — a stale bias past the junction causes wobble
         self.turn_intent = self.get_parameter('default_turn_intent').value
-        self._turn_intent_ns = None    # stamp of the last left/right decision; None = no active turn window
+        self.declare_parameter('intersection_bias_frac', 0.32)  # how far off-center (0-0.5) to pull the corridor walk in open rows; 0.5 = hug a wall
+        self.declare_parameter('open_row_streak_min', 2)        # consecutive open rows required before the bias engages, walking upward
         # Roof-shadow detector.  A hospital's overhanging roof throws a band of
         # shade across the road; the zone stop uses its distance as a stop cue.
         # Separate threshold from dark_thresh so shadows never become walls.
@@ -177,15 +177,11 @@ class EdgeVectorsPublisher(Node):
     def turn_intent_callback(self, msg):
         """Latch the requested branch direction ('left' / 'right' / 'straight').
 
-        Each left/right decision (re)opens a turn_hold_sec window during which
-        the centreline is biased toward that branch — the intersection detector
-        is not required to fire.  'straight' closes the window immediately.
+        The intent persists until the controller publishes the next value —
+        typically 'straight' after the junction is behind us — so a sign read
+        long before the junction still steers the branch when we get there.
         """
         self.turn_intent = msg.data.lower().strip()
-        if self.turn_intent in ('left', 'right'):
-            self._turn_intent_ns = self.get_clock().now().nanoseconds
-        else:
-            self._turn_intent_ns = None
 
     # ------------------------------------------------------------------
     # Geometry helpers
@@ -220,9 +216,12 @@ class EdgeVectorsPublisher(Node):
         if dark_raw is None:
             dark_raw = dark
         min_w = int(self.get_parameter('obstacle_min_width_px').value)
+        bias_frac = float(self.get_parameter('intersection_bias_frac').value)
+        open_streak_min = int(self.get_parameter('open_row_streak_min').value)
         rows, centers, widths, lreal, rreal = [], [], [], [], []
         cx = BEV_W // 2                      # the rover sits at the BEV centre column (L = 0)
         obstacle_D = None
+        open_streak = 0                      # consecutive open (real-border-missing) rows walked so far
         for by in range(BEV_H - 1, -1, -1):
             if self.fov_mask[by].sum() < 6:  # skip the narrow near-apex rows
                 continue
@@ -240,11 +239,35 @@ class EdgeVectorsPublisher(Node):
                 if dark_raw[by].any():
                     obstacle_D = D_FAR - by / self.px_per_m_y
                 break
-            mid = (xl + xr) // 2
+
+            is_l_real = xl > 0 and bool(dark[by, xl - 1])
+            is_r_real = xr < BEV_W - 1 and bool(dark[by, xr + 1])
+
+            # An "open" row -- at least one side has no real border, just the
+            # FOV edge -- means the road has opened into a junction here. On
+            # a purely-geometric midpoint, the walk drifts wherever the open
+            # side happens to pull it (usually toward whichever branch is
+            # wider in the BEV, not the commanded one). Once we've seen a
+            # short streak of open rows (debounces a single noisy gap) and a
+            # turn has been commanded, deliberately pull the walk off-centre
+            # toward that branch instead of splitting the corridor 50/50.
+            if not (is_l_real and is_r_real):
+                open_streak += 1
+            else:
+                open_streak = 0
+
+            if open_streak >= open_streak_min and self.turn_intent in ('left', 'right'):
+                # frac < 0.5 pulls toward xl (more negative bx -> more left,
+                # per _L_of_bx); frac > 0.5 pulls toward xr (more right).
+                frac = 0.5 - bias_frac if self.turn_intent == 'left' else 0.5 + bias_frac
+                mid = int(round(xl + frac * (xr - xl)))
+                mid = min(max(mid, xl + 1), xr - 1)  # never actually touch a wall
+            else:
+                mid = (xl + xr) // 2
+
             rows.append(by); centers.append(mid); widths.append(w)
-            # Record whether each side was bounded by a real border or just the FOV edge.
-            lreal.append(xl > 0 and bool(dark[by, xl - 1]))
-            rreal.append(xr < BEV_W - 1 and bool(dark[by, xr + 1]))
+            lreal.append(is_l_real)
+            rreal.append(is_r_real)
             cx = mid
         return rows, centers, widths, obstacle_D, lreal, rreal
 
@@ -342,28 +365,12 @@ class EdgeVectorsPublisher(Node):
         rr = np.array(rreal, dtype=bool)
         midband = (r < BEV_H * 0.70) & (r > BEV_H * 0.30)
         open_frac = float(np.mean(~(lr[midband] & rr[midband]))) if midband.sum() >= 4 else 0.0
+        confirm = int(self.get_parameter('intersection_confirm').value)
         if open_frac > 0.5:
-            self._intersection_count += 1
+            self._intersection_count = min(self._intersection_count + 1, confirm + 20)
         else:
             self._intersection_count = max(0, self._intersection_count - 1)
-        detected = self._intersection_count >= int(self.get_parameter('intersection_confirm').value)
-
-        # A finalised sign-board decision opens its own turn window: the branch
-        # bias applies for turn_hold_sec after the last left/right intent, with
-        # no dependency on the border-based detector above.  The flag below also
-        # feeds the controller's CTE-brake bypass, so the deliberate lateral
-        # offset is not mistaken for tracking error.
-        turn_active = False
-        if self._turn_intent_ns is not None:
-            age = (self.get_clock().now().nanoseconds - self._turn_intent_ns) * 1e-9
-            if age <= float(self.get_parameter('turn_hold_sec').value):
-                turn_active = True
-            else:
-                # Window over: also drop the latched direction so a stale sign
-                # decision cannot bias a later, unrelated junction.
-                self._turn_intent_ns = None
-                self.turn_intent = 'straight'
-        result['intersection'] = detected or turn_active
+        result['intersection'] = self._intersection_count >= confirm
 
         # Do not sample the centreline beyond what was tracked, or past an obstacle.
         max_D = D_FAR - r.min() / self.px_per_m_y
@@ -389,9 +396,9 @@ class EdgeVectorsPublisher(Node):
             # Optional lateral bias toward the commanded branch at a junction.
             if result['intersection']:
                 if self.turn_intent == 'left':
-                    L += 0.30
+                    L += 0.20
                 elif self.turn_intent == 'right':
-                    L -= 0.30
+                    L -= 0.20
             dxdby = 2.0 * a * by + b
             if i == 0 and near_slope is not None:      # use the local slope for the near heading
                 dxdby = near_slope
