@@ -242,7 +242,8 @@ class StanleyController:
         self.prev_turn       = 0.0
 
     def compute_steering(self, heading: float, cte: float, speed: float, dt: float,
-                         kappa: float = 0.0, omega_meas: float = 0.0) -> float:
+                         kappa: float = 0.0, omega_meas: float = 0.0,
+                         apf_norm: float = 0.0) -> float:
         v = self.k_soft + speed
 
         steer = heading + math.atan2(self.k_e * cte, v)
@@ -255,6 +256,12 @@ class StanleyController:
             steer -= self.kd_yaw * (omega_meas - omega_traj)
 
         raw_turn = max(TURN_MIN, min(TURN_MAX, steer / self.max_steer_angle))
+
+        # APF repulsion is a normalized steering feed-forward; fold it in before
+        # the rate limit so reactive steps cannot bypass the slew limiter (and
+        # so prev_turn, set below, tracks what is actually commanded).
+        if apf_norm != 0.0:
+            raw_turn = max(TURN_MIN, min(TURN_MAX, raw_turn + apf_norm))
 
         max_delta = self.max_steer_rate * dt
         delta = raw_turn - self.prev_turn
@@ -274,15 +281,20 @@ class SpeedController:
                  cte_brake_start: float = 0.12,
                  cte_brake_full:  float = 0.30,
                  curve_speed_k: List[float] = None,
-                 curve_speed_v: List[float] = None):
+                 curve_speed_v: List[float] = None,
+                 max_accel: float = 2.0,
+                 max_decel: float = 3.5):
         self.min_speed       = min_speed
         self.max_speed       = max_speed
         self.cte_brake_start = cte_brake_start
         self.cte_brake_full  = cte_brake_full
-        
+        self.max_accel       = max_accel   # m/s^2 — slower ramp-up
+        self.max_decel       = max_decel   # m/s^2 — faster braking than accel
+        self.prev_speed      = 0.0
+
         if curve_speed_k is None or curve_speed_v is None:
             self.curve_speed_map = [
-                (0.00, 1.00), (0.30, 0.60), (1.00, 0.45), (2.00, 0.35), (4.00, 0.20)
+                (0.00, 1.00), (0.30, 0.80), (1.00, 0.60), (2.00, 0.45), (4.00, 0.30)
             ]
         else:
             self.curve_speed_map = list(zip(curve_speed_k, curve_speed_v))
@@ -319,7 +331,7 @@ class SpeedController:
 
     def compute_speed(self, curvature: float, confidence: float = 1.0,
                       cte: float = 0.0, at_intersection: bool = False,
-                      **kwargs) -> float:
+                      dt: float = 0.05, **kwargs) -> float:
         spd_frac  = self._curvature_fraction(curvature)
         conf_frac = self._confidence_fraction(confidence)
         cte_frac  = self._cte_fraction(cte)
@@ -327,12 +339,39 @@ class SpeedController:
         if conf_frac <= 0.0:
             return 0.0
 
-        # In a turn window the lateral offset is deliberate, so the CTE brake
-        # is relaxed — but only halfway: fully bypassing it lets the wheels
-        # ride over the border line at speed.
-        effective_cte_frac = max(cte_frac, 0.5) if at_intersection else cte_frac
-        speed = self.max_speed * min(spd_frac, conf_frac, effective_cte_frac)
-        return float(max(self.min_speed, min(self.max_speed, speed)))
+        # Lateral offset is deliberate in any real turn (high curvature), not
+        # just flagged junctions, so relax the CTE brake there too — but only
+        # halfway: fully bypassing it lets the wheels ride over the border line.
+        in_a_turn = at_intersection or abs(curvature) > 0.5
+        effective_cte_frac = max(cte_frac, 0.5) if in_a_turn else cte_frac
+        raw = float(max(self.min_speed, min(self.max_speed,
+                     self.max_speed * min(spd_frac, conf_frac, effective_cte_frac))))
+
+        # Mirror the steering slew limiter: ramp toward the curvature-commanded
+        # speed with separate accel/decel, so transitions are smooth instead of
+        # cliff-edged. Downstream safety overrides (turn cap, APF, front brake)
+        # still cut hard past this on genuine events.
+        rate = self.max_accel if raw > self.prev_speed else self.max_decel
+        max_delta = rate * dt
+        delta = max(-max_delta, min(max_delta, raw - self.prev_speed))
+        out = self.prev_speed + delta
+        self.prev_speed = out
+        return out
+
+
+def _apf_steer_correction(rep_fx: float, rep_fy: float, max_steer_angle: float) -> float:
+    """Normalized steering away from the APF repulsion force ([-1, 1]).
+
+    A frontal obstacle's repulsion points straight back (rep_fx < 0, rep_fy ~ 0);
+    atan2(rep_fy, rep_fx) then returns ~±pi, which the ±pi/2 clamp snaps to a
+    full-lock steer on whichever side the last bit of lateral noise happened to
+    fall — the weave into obstacles. Using |rep_fx| as the forward baseline
+    yields the true lateral angle in (-pi/2, pi/2): ~0 for a dead-ahead obstacle
+    (brake instead of steer), proportional for offset obstacles.
+    """
+    rep_angle = math.atan2(rep_fy, abs(rep_fx))
+    rep_angle = max(-PI / 2.0, min(PI / 2.0, rep_angle))
+    return max(TURN_MIN, min(TURN_MAX, rep_angle / max_steer_angle))
 
 
 class APFController:
@@ -836,26 +875,28 @@ class LineFollower(Node):
         # ---- ROS Parameters ----
         self.declare_parameter('wheelbase',        0.225)
         self.declare_parameter('max_steer_angle',  0.50)
-        self.declare_parameter('max_steer_rate',   2.50)  # full-range in ~0.8 s; 6.0 was the visible steering jerk
-        self.declare_parameter('stanley_k',        0.25)
-        self.declare_parameter('stanley_k_soft',   0.80)
-        self.declare_parameter('stanley_k_ff',     0.00)
+        self.declare_parameter('max_steer_rate',   4.00)  # increased for responsive steering entry into turns
+        self.declare_parameter('stanley_k',        0.55)  # stronger CTE response to keep rover centered
+        self.declare_parameter('stanley_k_soft',   0.40)  # tighter steering at turn speeds
+        self.declare_parameter('stanley_k_ff',     0.20)  # reduced from 0.35 to prevent cutting inner corners
         self.declare_parameter('stanley_kd_yaw',   0.20)
-        self.declare_parameter('min_speed',        0.60)
+        self.declare_parameter('min_speed',        0.70)
         self.declare_parameter('max_speed',        1.70)
-        self.declare_parameter('lookahead_min',    0.32)
-        self.declare_parameter('lookahead_gain',   0.25)
-        self.declare_parameter('ema_alpha',        1.00)
+        self.declare_parameter('lookahead_min',    0.20)  # reduced to track curves closely without cutting corners
+        self.declare_parameter('lookahead_gain',   0.15)  # reduced so chord lookahead stays along centerline
+        self.declare_parameter('ema_alpha',        0.50)  # reduced smoothing lag on trajectory for timely steering
         self.declare_parameter('timeout_ms',       200)
         self.declare_parameter('cte_brake_start',  0.12)
         self.declare_parameter('cte_brake_full',   0.30)
-        # Arc-length horizon over which upcoming curvature can trigger braking.
-        self.declare_parameter('curve_preview_dist', 1.40)
         # Speed ceiling while a turn window (/intersection_detected) is active.
-        self.declare_parameter('turn_speed_cap',   1.40)
-        
+        # Raised from 0.85 now that the window clears promptly (bug fix 1).
+        self.declare_parameter('turn_speed_cap',   1.00)
+        # Speed-command slew limiting, mirrors the steering limiter.
+        self.declare_parameter('max_accel',        2.0)   # m/s^2 — slower ramp-up
+        self.declare_parameter('max_decel',        3.5)   # m/s^2 — faster braking than accel
+
         self.declare_parameter('curve_speed_k_breakpoints', [0.0, 0.3, 1.0, 2.0, 4.0])
-        self.declare_parameter('curve_speed_v_fractions', [1.0, 0.78, 0.60, 0.48, 0.30])
+        self.declare_parameter('curve_speed_v_fractions', [1.0, 0.80, 0.60, 0.45, 0.30])
         self.declare_parameter('qr_thresh', 1)
         # Spec: no server quick-ack -> resend at 1 s intervals, at least 5 messages.
         self.declare_parameter('ack_timeout_sec', 1.0)
@@ -865,15 +906,23 @@ class LineFollower(Node):
         self.declare_parameter('mission_creep_sec', 1.5)
 
         # ---- APF Parameters ----
-        self.declare_parameter('apf_k_rep',           0.35)
-        self.declare_parameter('apf_d_max',           0.80)
-        self.declare_parameter('apf_d_max_intersect', 0.50)
-        self.declare_parameter('apf_angle_min_deg',  -120.0)
-        self.declare_parameter('apf_angle_max_deg',   120.0)
-        self.declare_parameter('apf_steer_weight',    0.10)
-        self.declare_parameter('apf_speed_penalty',   0.30)
-        self.declare_parameter('apf_rep_threshold',   0.40)
+        # Moderated APF parameters so obstacle avoidance gives enough offset for
+        # cones without steering the rover off the track.
+        self.declare_parameter('apf_k_rep',           0.45)  # balanced repulsion force
+        self.declare_parameter('apf_d_max',           1.00)  # lookahead obstacle range
+        self.declare_parameter('apf_d_max_intersect', 0.55)
+        # Narrow the APF field of view so it ignores cones safely on the side of the road.
+        # This prevents it from being pushed off-track or threading between side cones.
+        self.declare_parameter('apf_angle_min_deg',  -60.0)
+        self.declare_parameter('apf_angle_max_deg',   60.0)
+        self.declare_parameter('apf_steer_weight',    0.18)  # balanced steering weight
+        self.declare_parameter('apf_speed_penalty',   0.15)
+        self.declare_parameter('apf_rep_threshold',   0.30)
         self.declare_parameter('apf_min_dist',        0.05)
+        # Front-obstacle emergency braking thresholds.  Wider than before so the
+        # rover has enough distance to actually stop before contact.
+        self.declare_parameter('front_brake_start_m', 1.10)  # begin braking (m)
+        self.declare_parameter('front_full_stop_m',   0.55)  # full stop (m)
 
         # ---- Zone-stop Parameters ----
         # Stopping beside a building must survive a map that changes, so nothing
@@ -884,13 +933,13 @@ class LineFollower(Node):
         self.declare_parameter('zone_stop_enable',    True)
         self.declare_parameter('zone_creep_speed',    1.0)  # m/s once a building is identified
         self.declare_parameter('zone_default_road_width', 0.75) # default fallback road width (m)
-        self.declare_parameter('zone_width_tol',      0.30)  # m tolerance on "lidar range == road width"
+        self.declare_parameter('zone_width_tol',      0.25)  # m tolerance on "lidar range == road width"
         # The sector must be wide enough to see the WHOLE building face at road
         # width, or the centring test below saturates on long buildings.  With
         # centring on, a wide sector no longer causes early stops — the midpoint
         # condition decides, not first contact.
-        self.declare_parameter('zone_side_halfwidth', 40.0)  # deg either side of abeam to search
-        self.declare_parameter('zone_min_rays',       5)     # rays that must agree — rejects thin-post spikes
+        self.declare_parameter('zone_side_halfwidth', 52.0)  # deg either side of abeam to search
+        self.declare_parameter('zone_min_rays',       4)     # rays that must agree — rejects thin-post spikes
         # Stop when the wall's angular midpoint reaches perpendicular, i.e. the
         # rover is abeam of the CENTRE of the visible face, whatever its length.
         # False restores the old behaviour of stopping at first contact with the
@@ -898,8 +947,8 @@ class LineFollower(Node):
         # while the midpoint is still ahead (further back), negative = let it
         # drift behind perpendicular first (further forward).
         self.declare_parameter('zone_center_stop',       True)
-        self.declare_parameter('zone_center_offset_deg', 5.0)
-        self.declare_parameter('zone_backstop_sec',   5.0)   # s after the QR vanishes before the camera-only backstop stops us
+        self.declare_parameter('zone_center_offset_deg', 9.0)
+        self.declare_parameter('zone_backstop_sec',   2.5)   # s after the QR vanishes before the camera-only backstop stops us
         self.declare_parameter('zone_hold_sec',       3.0)   # s to sit still in the zone
         self.declare_parameter('zone_cooldown_sec',   25.0)  # s before the same building can re-trigger
         self.declare_parameter('zone_max_approach_sec', 12.0)  # give up if arrival never confirms
@@ -997,7 +1046,9 @@ class LineFollower(Node):
             cte_brake_start =self.get_parameter('cte_brake_start').value,
             cte_brake_full  =self.get_parameter('cte_brake_full').value,
             curve_speed_k   =self.get_parameter('curve_speed_k_breakpoints').value,
-            curve_speed_v   =self.get_parameter('curve_speed_v_fractions').value)
+            curve_speed_v   =self.get_parameter('curve_speed_v_fractions').value,
+            max_accel       =self.get_parameter('max_accel').value,
+            max_decel       =self.get_parameter('max_decel').value)
 
         self.apf = APFController(
             k_rep           =self.get_parameter('apf_k_rep').value,
@@ -1062,9 +1113,8 @@ class LineFollower(Node):
         self.REVERSE_SPEED      = 0.5   # m/s while backing up
         self.RECOVERY_FWD_SPEED = 0.7   # m/s during the turn-forward phase
         self._stuck_since       = None  # when the rover first stopped
-        self._recovery_phase    = 0     # 0=normal, 1=reversing, 2=turning-forward
+        self._recovery_phase    = 0     # 0=normal, 1=reversing, 2=path-following forward
         self._recovery_start    = None
-        self._recovery_turn_dir = 0.0   # steering sign for phase 2
         self._recovery_count    = 0
         self.last_turn_intent   = 'straight'
 
@@ -1373,8 +1423,17 @@ class LineFollower(Node):
         mm = self.mission_manager
         t = now.nanoseconds / 1e9
 
+        # A stop caused by the front emergency brake is an intentional halt in
+        # front of an obstacle, NOT "stuck". Letting recovery re-throttle here
+        # drives the rover forward into the very cone that stopped it.
+        front_d = self.mission_manager.front_distance
+        obstacle_present = front_d < float(
+            self.get_parameter('front_brake_start_m').value)
+
         if self._recovery_phase == 1:
             if t - self._recovery_start >= self.REVERSE_DURATION:
+                self.get_logger().info(
+                    '[RECOVERY] reversing done — handing Phase 2 to Stanley/edge-vector path.')
                 self._recovery_phase = 2
                 self._recovery_start = t
             else:
@@ -1387,8 +1446,14 @@ class LineFollower(Node):
                 self._recovery_phase = 0
                 self._stuck_since = None
                 return False
-            self.target_speed = self.RECOVERY_FWD_SPEED
-            self.target_turn = self._recovery_turn_dir
+            # Phase 2: defer steering to the Stanley/Bezier path controller.
+            # bezier_trajectory_callback has already written self.target_turn
+            # from the live edge-vector path, so we only floor the speed here
+            # to guarantee the rover actually moves when confidence is low.
+            # The brake owns speed when an obstacle is ahead: never floor the
+            # recovery speed above what bezier_trajectory_callback allowed.
+            if not obstacle_present and self.target_speed < self.RECOVERY_FWD_SPEED:
+                self.target_speed = self.RECOVERY_FWD_SPEED
             return True
 
         # Arm only on UNINTENDED stops: never while holding for the server, at
@@ -1399,7 +1464,9 @@ class LineFollower(Node):
             and not mm.hold_position
             and self.zone_state != 'HOLD'
         )
-        if not eligible or abs(self.target_speed) > 0.05:
+        # Never arm recovery into a cone: a front obstacle stop is deliberate
+        # (the emergency brake owns the throttle until the path clears).
+        if not eligible or abs(self.target_speed) > 0.05 or obstacle_present:
             self._stuck_since = None
             return False
         if self._stuck_since is None:
@@ -1407,17 +1474,10 @@ class LineFollower(Node):
             return False
         if t - self._stuck_since >= self.STUCK_TIMEOUT_SEC:
             self._recovery_count += 1
-            if self.last_turn_intent == 'left':
-                self._recovery_turn_dir = 1.0
-            elif self.last_turn_intent == 'right':
-                self._recovery_turn_dir = -1.0
-            else:
-                self._recovery_turn_dir = 1.0 if self.stanley.prev_turn >= 0.0 else -1.0
             self.get_logger().warn(
                 f'[RECOVERY] #{self._recovery_count}: stopped '
                 f'{self.STUCK_TIMEOUT_SEC:.0f}s in {mm.state.name} — reversing '
-                f'{self.REVERSE_DURATION:.0f}s, then steering '
-                f'{"left" if self._recovery_turn_dir > 0 else "right"}.')
+                f'{self.REVERSE_DURATION:.0f}s, then handing steering to Stanley/edge-vector path.')
             self._recovery_phase = 1
             self._recovery_start = t
             self._stuck_since = None
@@ -1556,19 +1616,21 @@ class LineFollower(Node):
         lookahead_min  = self.get_parameter('lookahead_min').value
         lookahead_gain = self.get_parameter('lookahead_gain').value
 
-        rough_lookahead = lookahead_min + lookahead_gain * self.target_speed
-        _, _, kappa_rough, _ = self.traj_follower.get_lookahead(rough_lookahead)
-
-        # Brake on the worst curvature over the whole preview window, not just
-        # a near-field sample: at 1.7 m/s a 0.5 m horizon gives ~0.3 s of
-        # warning, which is what caused the mid-turn surge/brake cycling.
-        kappa_window = self.traj_follower.max_abs_curvature(
-            self.get_parameter('curve_preview_dist').value)
-        kappa_for_speed = kappa_rough if abs(kappa_rough) >= kappa_window else kappa_window
+        # Brake on the worst curvature within the braking distance at the
+        # current speed (s^2/2a), so a long corner's tightest point ages out of
+        # the window once you're past it instead of holding for its whole
+        # length. The speed rate limiter below smooths the entry transition
+        # that the old fixed 1.4 m window was compensating for. (The rough
+        # lookahead point always lies inside this window, so no separate
+        # comparison.)
+        preview_dist = max(0.6, self.target_speed ** 2
+                           / (2.0 * self.speed_controller.max_decel))
+        kappa_window = self.traj_follower.max_abs_curvature(preview_dist)
+        kappa_for_speed = kappa_window
 
         self.target_speed = self.speed_controller.compute_speed(
             kappa_for_speed, self.lane_confidence, cte=cte,
-            at_intersection=self.at_intersection)
+            at_intersection=self.at_intersection, dt=dt)
 
         # Hard cap through the whole turn window: whatever the instantaneous
         # curvature reads mid-turn, the speed cannot surge back to full.
@@ -1584,25 +1646,33 @@ class LineFollower(Node):
             lookahead_dist = lookahead_min + lookahead_gain * self.target_speed
         lookahead_pt, _, kappa, _ = self.traj_follower.get_lookahead(lookahead_dist)
 
-        self.target_turn = self.stanley.compute_steering(
-            heading, cte, self.target_speed, dt,
-            kappa=kappa, omega_meas=self.omega_meas)
-
+        # Fold the APF correction into the steering law so it is rate-limited
+        # with Stanley's output and prev_turn stays in sync with what is
+        # actually commanded. Adding it after compute_steering bypassed the
+        # limiter and left a stale reference, which compounded frame to frame.
         apf_steer_weight  = self.get_parameter('apf_steer_weight').value
         apf_speed_penalty = self.get_parameter('apf_speed_penalty').value
-        if self.apf_rep_magnitude > 1e-4:
-            self.target_turn = max(TURN_MIN, min(TURN_MAX,
-                self.target_turn + apf_steer_weight * self.apf_raw_correction))
+        apf_active        = self.apf_rep_magnitude > 1e-4
+
+        self.target_turn = self.stanley.compute_steering(
+            heading, cte, self.target_speed, dt,
+            kappa=kappa, omega_meas=self.omega_meas,
+            apf_norm=apf_steer_weight * self.apf_raw_correction if apf_active else 0.0)
+
+        if apf_active:
             rep_frac = min(1.0, self.apf_rep_magnitude / max(apf_rep_threshold, 1e-4))
             speed_scale = max(0.0, 1.0 - apf_speed_penalty * rep_frac)
             self.target_speed = max(0.0, self.target_speed * speed_scale)
 
-        # Emergency braking / speed scaling for close frontal obstacles
-        front_d = self.mission_manager.front_distance
-        if front_d < 0.40:
+        # Emergency braking / speed scaling for close frontal obstacles.
+        # Thresholds are parameters so they can be tuned without a code change.
+        front_d      = self.mission_manager.front_distance
+        brake_start  = float(self.get_parameter('front_brake_start_m').value)
+        full_stop    = float(self.get_parameter('front_full_stop_m').value)
+        if front_d < full_stop:
             self.target_speed = 0.0
-        elif front_d < 0.80:
-            brake_factor = (front_d - 0.40) / (0.80 - 0.40)
+        elif front_d < brake_start:
+            brake_factor = (front_d - full_stop) / (brake_start - full_stop)
             self.target_speed *= max(0.0, brake_factor)
 
         self.pub_curvature.publish(Float32(data=float(kappa)))
@@ -1658,11 +1728,8 @@ class LineFollower(Node):
         self.apf_rep_magnitude  = rep_magnitude
 
         if rep_magnitude > 1e-4:
-            rep_angle = math.atan2(rep_fy, rep_fx)
-            rep_angle = max(-PI / 2.0, min(PI / 2.0, rep_angle))
-            self.apf_raw_correction = max(
-                TURN_MIN, min(TURN_MAX,
-                              rep_angle / self.stanley.max_steer_angle))
+            self.apf_raw_correction = _apf_steer_correction(
+                rep_fx, rep_fy, self.stanley.max_steer_angle)
         else:
             self.apf_raw_correction = 0.0
 

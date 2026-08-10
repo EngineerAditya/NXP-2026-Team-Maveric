@@ -85,8 +85,8 @@ class EdgeVectorsPublisher(Node):
         # Tunable parameters.
         self.declare_parameter('camera_height_m', 0.196)   # camera height above ground (m); tune until a straight road's borders are vertical in the BEV
         self.declare_parameter('dark_thresh', 50)         # intensity at/below which a pixel is a border or obstacle (0-255)
-        self.declare_parameter('line_buffer_px', 4)        # horizontal virtual buffer radius around black line (px; 4 px radius = 9 px buffer width, thicker than real line)
-        self.declare_parameter('alpha_poly', 0.50)         # centreline EMA weight for the newest frame (0 = frozen, 1 = no smoothing); raised for 1.7 m/s, where EMA lag steers late into turns
+        self.declare_parameter('line_buffer_px', 8)        # horizontal virtual buffer radius around black line (px; 8 px radius = 17 px buffer width, thicker than real line)
+        self.declare_parameter('alpha_poly', 0.50)         # centreline EMA weight for the newest frame (0 = frozen, 1 = no smoothing); raised to reduce turn lag
         self.declare_parameter('min_track_rows', 8)        # minimum tracked rows required to accept a fit
         self.declare_parameter('obstacle_min_width_px', 2.5) # corridor narrower than this (px) is treated as blocked
         self.declare_parameter('intersection_width_factor', 1.9)  # width-ratio junction threshold (reserved for tuning)
@@ -368,7 +368,10 @@ class EdgeVectorsPublisher(Node):
         open_frac = float(np.mean(~(lr[midband] & rr[midband]))) if midband.sum() >= 4 else 0.0
         confirm = int(self.get_parameter('intersection_confirm').value)
         if open_frac > 0.5:
-            self._intersection_count = min(self._intersection_count + 1, confirm + 20)
+            # Cap at confirm: it latches the flag already, and any higher cap
+            # only delays clearing (one decrement per closed frame) long after
+            # the road has closed back up — e.g. mid-corner border drift.
+            self._intersection_count = min(self._intersection_count + 1, confirm)
         else:
             self._intersection_count = max(0, self._intersection_count - 1)
         result['intersection'] = self._intersection_count >= confirm

@@ -15,7 +15,7 @@ setup(
     version='0.0.0',
     packages=find_packages(exclude=['test']),
     package_data={
-        package_name: ['*.h5'],
+        package_name: ['models/*.onnx'],
     },
     data_files=standard_data_files,
     install_requires=['setuptools'],

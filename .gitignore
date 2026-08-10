@@ -1,6 +1,23 @@
+# colcon build artifacts
 build/
 install/
 log/
-__pycache__/
-*.pyc
+
+# upstream NXP repo (separate clone)
 NXP_CUP_INDIA_2026/
+
+# training dataset (too large for git)
+Sign_Board_Detection_Data_Set__NXP_CUP_INDIA_2026/
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# editor / os
+.vscode/
+.idea/
+*.swp
+.DS_Store
