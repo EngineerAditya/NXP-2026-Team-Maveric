@@ -397,10 +397,36 @@ class ObjectRecognizer(Node):
         # Arrow boxes smaller than this abstain instead of guessing a direction.
         # Raising it trades recall for safety; see sign_yolo.decode_board.
         self.declare_parameter('yolo_min_arrow_px', MIN_ARROW_PX)
-        # Measured 40 ms/frame through cv2.dnn on CPU (~25 Hz) against a 30 Hz
-        # camera, and this node shares the machine with Gazebo. Subsampling frame rate
-        # to every 6th frame (~5 Hz) reduces CPU load to preserve Real Time Factor (RTF).
-        self.declare_parameter('yolo_every_n', 2)
+        # Subsample: run the detector on every Nth frame only.
+        #
+        # This node shares a machine with Gazebo, and RTF is set by whether the
+        # physics loop gets its timeslices.  What competes for those is not the
+        # detector's latency but its CPU footprint - see `cv_threads` below.
+        # Measured cost of one forward() at 512x512 on this class of machine:
+        # ~52 ms wall, ~206 ms of CPU at the 4-thread cap.  The camera is 30 Hz,
+        # so every_n is a direct divider on that: 6 gives ~5 Hz and ~1.0
+        # core-second per wall second.  At the previous value of 2 (~15 Hz) it
+        # was ~7.7 - most of a 12-thread box, spent whether or not a board was
+        # anywhere in view.
+        #
+        # The floor on every_n is the vote layer, not the frame rate: an
+        # approach must yield `vote_min_reads` LEGIBLE yolo reads, and legible
+        # frames are only the near part of the approach because
+        # `yolo_min_arrow_px` abstains on the far ones.  ~5 Hz leaves comfortable
+        # margin over the 3 needed; drop to 4 if the reads ever come up thin.
+        self.declare_parameter('yolo_every_n', 6)
+        # Cap OpenCV's thread pool for this process.  Left at the default,
+        # cv2.dnn fans one forward() across every hardware thread and burns
+        # ~513 ms of CPU to produce the SAME result in the SAME 52 ms of wall
+        # time that 4 threads produce for ~206 ms.  The extra ~300 ms is pure
+        # oversubscription, and it is taken directly out of Gazebo's physics
+        # loop.  Detections are bit-identical either way, so this costs nothing
+        # but the cores it stops stealing.  Below 4 the wall time does start to
+        # climb (2 threads: ~90 ms; 1: ~170 ms), so 4 is the knee.
+        #
+        # Process-global, but the classical readers cost ~0.2 ms/frame and are
+        # unaffected.
+        self.declare_parameter('cv_threads', 4)
         # --- segmentation (classical readers only) ---
         self.declare_parameter('green_lo', [35, 40, 40])
         self.declare_parameter('green_hi', [95, 255, 255])
@@ -434,6 +460,10 @@ class ObjectRecognizer(Node):
         self.declare_parameter('use_known_patterns', False)
         self.declare_parameter('known_patterns', KNOWN_PATTERNS)
 
+        cv_threads = int(self.get_parameter('cv_threads').value)
+        if cv_threads > 0:
+            cv2.setNumThreads(cv_threads)
+
         self.bridge = CvBridge()
         self.create_subscription(Image, '/camera/image_raw',
                                  self.camera_image_callback, QOS)
@@ -465,8 +495,13 @@ class ObjectRecognizer(Node):
                 self.yolo = None
 
         self.get_logger().info(
-            'Object Recognizer ready (%s -> quad -> bbox, approach vote).'
-            % ('yolo' if self.yolo else 'no yolo'))
+            'Object Recognizer ready (%s -> quad -> bbox, approach vote); '
+            'yolo every %d frames (~%.1f Hz off a 30 Hz camera), '
+            'cv2 threads=%d.'
+            % ('yolo' if self.yolo else 'no yolo',
+               max(int(self.get_parameter('yolo_every_n').value), 1),
+               30.0 / max(int(self.get_parameter('yolo_every_n').value), 1),
+               cv2.getNumThreads()))
 
     # ------------------------------------------------------------------
     def camera_image_callback(self, message):

@@ -12,11 +12,17 @@ def generate_launch_description():
         output='screen'
     )
 
+    # De-prioritised: this node runs the sign detector, which is the only
+    # heavy CPU consumer in the stack.  RTF is set by whether Gazebo's physics
+    # loop gets its timeslices, and at equal priority the detector's threads
+    # preempt it.  Raising niceness needs no privileges and changes nothing
+    # about what the node computes - only when it is allowed to compute it.
     object_recog_node = Node(
         package=pkg_name,
         executable='detect',
         name='object_recog',
-        output='screen'
+        output='screen',
+        prefix='nice -n 10'
     )
 
     qr_detector_node = Node(
