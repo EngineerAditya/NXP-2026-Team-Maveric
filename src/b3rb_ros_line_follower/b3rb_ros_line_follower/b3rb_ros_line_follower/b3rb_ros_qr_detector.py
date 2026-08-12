@@ -33,17 +33,25 @@ except ImportError:
 FX = 277.19135284
 CX = 160.0
 
-# DELIBERATELY NO DISTANCE IS DERIVED FROM THE QR.
-# Range from the symbol's pixel width would assume a fixed printed size; a smaller
-# QR on a redesigned board would silently scale every distance.  Only two things
-# are taken from the symbol, both independent of how big it is printed:
+# The raw pixel box is published as-is.  Turning it into a range is the
+# controller's job (it owns the board-geometry parameters), but the reasoning
+# behind publishing the box at all is worth recording here:
+#
+# Every sign board in every map is the SAME model — a 0.6 x 0.6 m panel whose
+# printed symbol measures 0.548 m, centred at z = 0.9 m, with no collision shape
+# at all.  So the symbol's size in frame is a genuine range measurement, not an
+# assumption about "how big someone printed it": there is exactly one board model
+# in dream_world and it does not vary between maps.  Height is preferred over
+# width because a vertical extent on a vertical panel is not foreshortened when
+# the board is viewed obliquely, which is the normal case on approach.
+#
 #   bearing_deg - from the symbol's POSITION in frame (an angle, not a size)
-#   top_px      - the top edge row.  The boards are wall-mounted above the camera,
-#                 so closing in slides the symbol UP and finally clips it out of
+#   top_px      - the top edge row.  The boards are mounted above the camera, so
+#                 closing in slides the symbol UP and finally clips it out of
 #                 frame.  Measured over 14 live approaches: every closest read has
-#                 the QR touching row 0.  "Was clipping, now gone" therefore means
-#                 "too close to read", whatever the symbol's size.
-# Distance is measured by the LIDAR, against the road edge from edge_vectors.
+#                 the QR touching row 0 — which the pinhole model puts at
+#                 d = 2.27 m, the same distance in every map.
+#   w_px, h_px  - the symbol's pixel box, for the range fix.
 QR_TOP_CLIP_PX = 3          # top row at or below this counts as clipping the frame
 
 
@@ -53,8 +61,10 @@ class QRDetector(Node):
 
     Publishes:
       /qr_detection  std_msgs/String  - the raw payload (unchanged contract)
-      /qr_geometry   std_msgs/String  - "payload|bearing_deg|top_px|clipping"
-                                        No distance: see the note above.
+      /qr_geometry   std_msgs/String  - "payload|bearing_deg|top_px|clipping|w_px|h_px"
+                                        The last two fields were appended, so any
+                                        older subscriber that splits and reads the
+                                        first four still works unchanged.
     """
     def __init__(self):
         super().__init__('qr_detector')
@@ -110,14 +120,17 @@ class QRDetector(Node):
             self.publisher_qr.publish(msg)
 
             if rect is not None:
-                left, top, width, _height = rect
+                left, top, width, height = rect
                 bearing = math.degrees(math.atan2(left + width / 2.0 - CX, FX))
                 clipping = 1 if top <= QR_TOP_CLIP_PX else 0
                 # payload | bearing(deg, +ve = right of centre) | top row | clipping
+                #         | symbol width px | symbol height px
                 self.publisher_geom.publish(String(
-                    data=f"{qr_data}|{bearing:.1f}|{top:.0f}|{clipping}"))
+                    data=f"{qr_data}|{bearing:.1f}|{top:.0f}|{clipping}"
+                         f"|{width:.1f}|{height:.1f}"))
                 self.get_logger().info(
                     f"QR {qr_data} bearing={bearing:+.1f}d top={top:.0f}px "
+                    f"box={width:.0f}x{height:.0f}px "
                     f"{'CLIPPING' if clipping else ''}")
             else:
                 self.get_logger().info(f"Published QR Data: {qr_data}")

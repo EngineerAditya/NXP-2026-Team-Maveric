@@ -926,14 +926,54 @@ class LineFollower(Node):
 
         # ---- Zone-stop Parameters ----
         # Stopping beside a building must survive a map that changes, so nothing
-        # here uses a coordinate, and nothing uses the QR's apparent SIZE (a
-        # smaller printed QR would silently scale any size-derived distance).
-        # The QR supplies identity and side only.  Distance comes from the LIDAR,
-        # judged against the road edge that edge_vectors measures live.
+        # here uses a coordinate.  What DOES carry across maps is the model set:
+        # dream_world spawns the same sign board, the same office, the same
+        # hospital and the same trolley bed in every raceway — only the poses
+        # move.  The zone marker is the QR sign board itself, and the geometry
+        # below is that board's, measured out of its own SDF and texture.
         self.declare_parameter('zone_stop_enable',    True)
-        self.declare_parameter('zone_creep_speed',    1.0)  # m/s once a building is identified
+        self.declare_parameter('zone_creep_speed',    0.6)  # m/s once a building is identified
+
+        # ---- PRIMARY: QR range fix + odometry countdown ----
+        # The sign board is a 0.6 m panel at z = 0.9 m carrying a 0.548 m printed
+        # symbol, and it has NO collision geometry — the lidar cannot see the zone
+        # marker at all, only the building parked a metre or so behind it.  The
+        # camera can, so the range is taken there: for a vertical panel, pixel
+        # HEIGHT is a clean range cue (unlike width, it is not foreshortened when
+        # the board is viewed obliquely on approach).
+        #
+        #     range = fy * symbol_height_m / height_px
+        #
+        # One fix (range + bearing) pins the board as a point in the odom frame.
+        # After that the stop is pure dead reckoning over ~2.3 m, which is why
+        # this survives a curved approach: "abeam" is re-evaluated against the
+        # rover's CURRENT heading every tick, instead of hunting for a wall in a
+        # body-fixed lidar sector that swings around as the rover turns.
+        self.declare_parameter('zone_qr_fix_enable',   True)
+        self.declare_parameter('zone_qr_symbol_m',     0.548)  # printed symbol height (m)
+        self.declare_parameter('zone_qr_fy',           277.19135284)  # camera fy (px)
+        self.declare_parameter('zone_qr_cy',           120.0)  # camera cy (px)
+        self.declare_parameter('zone_qr_centre_z_m',   0.9)    # symbol centre height (m)
+        self.declare_parameter('zone_qr_cam_z_m',      0.1925) # camera height above ground (m)
+        self.declare_parameter('zone_qr_cam_x_m',      0.189)  # camera ahead of base_link (m)
+        self.declare_parameter('zone_qr_min_px',       18.0)   # reject junk boxes
+        self.declare_parameter('zone_qr_min_fixes',    3)      # before the fix is trusted
+        self.declare_parameter('zone_qr_max_range_m',  6.0)    # reject a board across the map
+        self.declare_parameter('zone_qr_min_range_m',  0.8)
+        self.declare_parameter('zone_qr_max_bearing_deg', 32.0)  # HFOV is 60 deg
+        # Stop this far BEFORE the board comes abeam.  Covers the throttle->motion
+        # lag and the last unobserved scan interval; the speed term adds the rest.
+        self.declare_parameter('zone_stop_lead_m',     0.12)
+        self.declare_parameter('zone_stop_lead_sec',   0.15)
+        # Hard backstop on the fix: if the countdown somehow never reaches zero,
+        # stop once we are inside this radius of the board.
+        self.declare_parameter('zone_fix_radius_m',    0.70)
         self.declare_parameter('zone_default_road_width', 0.75) # default fallback road width (m)
-        self.declare_parameter('zone_width_tol',      0.25)  # m tolerance on "lidar range == road width"
+        # Widened from 0.25: a missed zone stop (drives past, scores nothing for
+        # that delivery) costs far more than an early one (worst case INVALID,
+        # a mark deduction, per the competition rules) — bias this gate toward
+        # firing reliably rather than precisely.
+        self.declare_parameter('zone_width_tol',      0.50)  # m tolerance on "lidar range == road width"
         # The sector must be wide enough to see the WHOLE building face at road
         # width, or the centring test below saturates on long buildings.  With
         # centring on, a wide sector no longer causes early stops — the midpoint
@@ -948,22 +988,45 @@ class LineFollower(Node):
         # drift behind perpendicular first (further forward).
         self.declare_parameter('zone_center_stop',       True)
         self.declare_parameter('zone_center_offset_deg', 9.0)
-        self.declare_parameter('zone_backstop_sec',   2.5)   # s after the QR vanishes before the camera-only backstop stops us
+        # Camera-only backstop, used when no range fix was ever obtained.  It is
+        # a DISTANCE, not a duration: the QR always clips out of frame at the
+        # same 2.27 m (fixed board height, fixed camera height, same models in
+        # every map), so "how far past the last sighting" is a constant of the
+        # geometry.  The old 2.5 s timer overshot by 2.5 m at the old 1.0 m/s
+        # creep, which is most of why a missed primary trigger ended up parked
+        # well past the zone.
+        self.declare_parameter('zone_backstop_m',     2.10)
         self.declare_parameter('zone_hold_sec',       3.0)   # s to sit still in the zone
         self.declare_parameter('zone_cooldown_sec',   25.0)  # s before the same building can re-trigger
         self.declare_parameter('zone_max_approach_sec', 12.0)  # give up if arrival never confirms
-        # --- Hospital roof-shadow stop ---
-        # A hospital's overhanging roof throws a shadow band across the road.
-        # edge_vectors reports how far ahead it is on /shadow_distance.
+        # --- Hospital roof-shadow stop: LAST-RESORT FALLBACK ONLY ---
+        # Kept because it costs nothing behind the QR fix, but it must not be
+        # promoted to primary, and it will not transfer to a new map on its own:
+        #   * the world's sun is <direction>0 0 -1</direction> — straight down.
+        #     A vertical sun throws no lateral shadow, so any band that lands on
+        #     the road comes from the porch overhang alone, and only where that
+        #     overhang happens to point at the road.  The Hospital model is
+        #     spawned at a different yaw in every zone (1.56, -1.60, 2.54 in
+        #     Raceway_1), so which way the porch faces is a per-placement
+        #     accident, not a property of the model.
+        #   * every sign board carries TWO directional lights at diffuse 5.0
+        #     whose direction follows the BOARD's yaw.  Six boards means twelve
+        #     scene-wide lights whose directions are set by the map layout, so
+        #     the shading near a hospital is re-rolled whenever the layout is.
+        # Tuning a threshold against one map's shading therefore over-fits to
+        # that map.  The QR fix above depends on none of this.
         self.declare_parameter('zone_shadow_enable',  True)
         # /shadow_distance saturates at D_NEAR (0.45 m, the closest ground the
         # camera can see), so 0.50 fires only once the shade fills the bottom of
         # the view — i.e. the rover's nose is already inside the band.  Must
         # stay above 0.45 or the trigger can never fire.
-        self.declare_parameter('zone_shadow_stop_m',  -1.0)
-        # Patients stop on the lidar trigger, hospitals on the roof-shadow
-        # trigger.  Set False to arm both and let whichever fires first win.
-        self.declare_parameter('zone_split_by_type', True)
+        self.declare_parameter('zone_shadow_stop_m',  0.50)
+        # Now that the QR fix owns the decision, both remaining triggers are
+        # fallbacks and there is no reason to rank them by building type — the
+        # old split left a hospital with NO armed fallback for the first 7 s,
+        # which at creep speed is several metres of unprotected approach.  False
+        # arms both and lets whichever fires first win.
+        self.declare_parameter('zone_split_by_type', False)
         # If the shadow never fires on a hospital approach, fall back to the
         # lidar trigger rather than driving past.
         self.declare_parameter('zone_hospital_lidar_fallback_sec', 7.0)
@@ -1026,6 +1089,10 @@ class LineFollower(Node):
         self.pub_apf_rep_fy     = self.create_publisher(Float32, '/debug/apf_rep_fy', QOS_PROFILE_DEFAULT)
         self.pub_apf_repulsion  = self.create_publisher(Float32, '/debug/apf_repulsion', QOS_PROFILE_DEFAULT)
         self.pub_apf_correction = self.create_publisher(Float32, '/debug/apf_correction', QOS_PROFILE_DEFAULT)
+        # Live zone-fix countdown, for validating an approach without re-reading
+        # the log: metres still to run before the sign board comes abeam.
+        self.pub_zone_to_go = self.create_publisher(Float32, '/debug/zone_to_go', QOS_PROFILE_DEFAULT)
+        self.pub_zone_range = self.create_publisher(Float32, '/debug/zone_range', QOS_PROFILE_DEFAULT)
 
         # ---- Controller objects ----
         self.traj_follower = TrajectoryFollower(
@@ -1086,6 +1153,7 @@ class LineFollower(Node):
 
         self.current_x          = 0.0
         self.current_y          = 0.0
+        self.current_yaw        = 0.0
 
         # ---- Zone-stop state ----
         self.zone_state    = 'IDLE'    # IDLE -> APPROACH -> HOLD -> IDLE
@@ -1094,8 +1162,12 @@ class LineFollower(Node):
         self.zone_t0       = None      # when the approach started
         self.zone_hold_t0  = None
         self.zone_visited  = {}        # building -> time of last stop (cooldown)
-        self.qr_last_time  = None      # last /qr_geometry for the current target
         self.qr_was_clipping = False   # symbol reached the top of frame before it vanished
+        # Odom-frame fixes of the sign board for the current target.  Each entry
+        # is (x, y); the working estimate is their component-wise median, so a
+        # single mis-sized pixel box cannot drag the stop point.
+        self.zone_fixes    = []
+        self.zone_odom_at_last_qr = None   # (x, y) when the target QR was last decoded
         self.lane_left_m   = None      # road geometry from edge_vectors
         self.lane_right_m  = None
         self.lane_width_m  = None      # measured road width - the lidar stop reference
@@ -1150,13 +1222,13 @@ class LineFollower(Node):
     # ------------------------------------------------------------------
 
     def qr_geometry_callback(self, message):
-        """Arm an approach when a building QR is seen.  Identity only — no range.
+        """Arm an approach when a building QR is seen, and fix the board in odom.
 
-        Payload is 'text|bearing_deg|top_px|clipping' from the QR detector.  The
-        bearing says which side of the road the building is on; `clipping` says the
-        symbol has climbed to the top of frame, i.e. we are as close as the camera
-        can read.  Neither is a distance, and neither depends on how big the QR is
-        printed — the distance judgement is the lidar's job.
+        Payload is 'text|bearing_deg|top_px|clipping[|w_px|h_px]'.  The bearing
+        says which side of the road the building is on; `clipping` says the symbol
+        has climbed to the top of frame, i.e. we are as close as the camera can
+        read.  When the pixel box is present it also yields a range, which is what
+        turns a bearing into an actual point to stop beside.
         """
         if not self.get_parameter('zone_stop_enable').value:
             return
@@ -1200,13 +1272,124 @@ class LineFollower(Node):
             self.zone_side = 'R' if bearing >= 0.0 else 'L'
             self.zone_t0 = now
             self.qr_was_clipping = False
+            self.zone_fixes = []
+            self.zone_odom_at_last_qr = None
             self.get_logger().info(
                 f'[ZONE] {name} sighted on the {self.zone_side} — slowing to creep')
 
         if self.zone_state == 'APPROACH' and name == self.zone_target:
-            self.qr_last_time = now
+            self.zone_odom_at_last_qr = (self.current_x, self.current_y)
             if clipping:
                 self.qr_was_clipping = True
+            h_px = None
+            if len(parts) >= 6:
+                try:
+                    h_px = float(parts[5])
+                except ValueError:
+                    h_px = None
+            try:
+                top_px = float(_top_s)
+            except ValueError:
+                top_px = None
+            self._add_zone_fix(bearing, h_px, top_px, clipping)
+
+    def _range_cross_check(self, h_px, top_px, rng):
+        """Second, independent range estimate — a self-test of the calibration.
+
+        The primary range comes from the symbol's SIZE in frame.  This one comes
+        from its POSITION: the symbol centre sits at a known height, the camera
+        looks level, so the row it lands on fixes the range through the same
+        pinhole.  The two share no constant except the intrinsics, so agreement
+        means `zone_qr_symbol_m` and the mounting heights are all right — and a
+        persistent disagreement in a new map is the one thing that would
+        silently bias every stop, so it is worth being told about.
+        """
+        cy = float(self.get_parameter('zone_qr_cy').value)
+        dz = (float(self.get_parameter('zone_qr_centre_z_m').value)
+              - float(self.get_parameter('zone_qr_cam_z_m').value))
+        v_centre = top_px + h_px / 2.0
+        if cy - v_centre < 1.0:          # symbol at/above the optical axis: ill-conditioned
+            return
+        d_row = float(self.get_parameter('zone_qr_fy').value) * dz / (cy - v_centre)
+        err = abs(d_row - rng) / max(rng, 1e-6)
+        if err > 0.20:
+            self.get_logger().warn(
+                f'[ZONE] QR range self-check disagrees by {err*100:.0f}% '
+                f'(size={rng:.2f} m vs row={d_row:.2f} m). Check '
+                f'zone_qr_symbol_m / zone_qr_cam_z_m against this board.',
+                throttle_duration_sec=5.0)
+
+    def _add_zone_fix(self, bearing_deg, h_px, top_px, clipping):
+        """Turn one QR sighting into an odom-frame fix of the sign board.
+
+        A clipped symbol has lost its top rows, so its pixel height understates
+        the range — those frames still keep the approach alive but must never
+        feed the fix.
+        """
+        if not bool(self.get_parameter('zone_qr_fix_enable').value):
+            return
+        if h_px is None or clipping:
+            return
+        if h_px < float(self.get_parameter('zone_qr_min_px').value):
+            return
+        if abs(bearing_deg) > float(self.get_parameter('zone_qr_max_bearing_deg').value):
+            return
+        # Stale odometry would place the fix at a pose the rover was never in.
+        if (self.get_clock().now() - self.last_odom_time).nanoseconds / 1e9 > \
+                self.get_parameter('timeout_ms').value / 1000.0:
+            return
+
+        fy = float(self.get_parameter('zone_qr_fy').value)
+        rng = fy * float(self.get_parameter('zone_qr_symbol_m').value) / h_px
+        if not (float(self.get_parameter('zone_qr_min_range_m').value) <= rng <=
+                float(self.get_parameter('zone_qr_max_range_m').value)):
+            return
+        if top_px is not None:
+            self._range_cross_check(h_px, top_px, rng)
+
+        # Camera frame -> base_link.  Bearing is +ve to the RIGHT of centre,
+        # which is -y in the rover's frame.
+        th = math.radians(bearing_deg)
+        bx = float(self.get_parameter('zone_qr_cam_x_m').value) + rng * math.cos(th)
+        by = -rng * math.sin(th)
+
+        c, s = math.cos(self.current_yaw), math.sin(self.current_yaw)
+        px = self.current_x + bx * c - by * s
+        py = self.current_y + bx * s + by * c
+
+        self.zone_fixes.append((px, py))
+        if len(self.zone_fixes) > 15:
+            self.zone_fixes.pop(0)
+
+    def _zone_fix_point(self):
+        """Median of the accumulated fixes, or None until there are enough."""
+        if len(self.zone_fixes) < int(self.get_parameter('zone_qr_min_fixes').value):
+            return None
+        xs = sorted(f[0] for f in self.zone_fixes)
+        ys = sorted(f[1] for f in self.zone_fixes)
+        m = len(xs) // 2
+        return xs[m], ys[m]
+
+    def _zone_fix_progress(self):
+        """(distance still to run before abeam, straight-line range) or None.
+
+        Both are measured from the rover's CURRENT pose and heading, so a rover
+        still coming out of a bend gets the same answer as one on a straight —
+        which is the whole point of fixing the board in odom rather than hunting
+        for it in a body-fixed lidar sector.
+        """
+        p = self._zone_fix_point()
+        if p is None:
+            return None
+        # Without live odometry the fix cannot be counted down, and a frozen pose
+        # would hold to_go constant forever.  Fall through to the lidar instead.
+        if (self.get_clock().now() - self.last_odom_time).nanoseconds / 1e9 > \
+                self.get_parameter('timeout_ms').value / 1000.0:
+            return None
+        dx = p[0] - self.current_x
+        dy = p[1] - self.current_y
+        ahead = dx * math.cos(self.current_yaw) + dy * math.sin(self.current_yaw)
+        return ahead, math.hypot(dx, dy)
 
     def _side_obstacle_distance(self, side):
         """Nearest solid return abeam on `side`, or None.
@@ -1287,6 +1470,15 @@ class LineFollower(Node):
             width + float(self.get_parameter('zone_width_tol').value))
         return 'none' if off is None else f'{off:+.1f}deg'
 
+    def _zone_reset(self):
+        """Return the zone machine to IDLE and drop everything leg-specific."""
+        self.zone_state = 'IDLE'
+        self.zone_target = None
+        self.zone_side = None
+        self.qr_was_clipping = False
+        self.zone_fixes = []
+        self.zone_odom_at_last_qr = None
+
     def _update_zone_stop(self, now):
         """Drive the zone state machine.  Returns True while it owns the throttle."""
         if not self.get_parameter('zone_stop_enable').value:
@@ -1301,10 +1493,7 @@ class LineFollower(Node):
                     float(self.get_parameter('zone_hold_sec').value):
                 self.get_logger().info(f'[ZONE] leaving {self.zone_target}')
                 self.zone_visited[self.zone_target] = now
-                self.zone_state = 'IDLE'
-                self.zone_target = None
-                self.zone_side = None
-                self.qr_was_clipping = False
+                self._zone_reset()
                 return False
             return True
 
@@ -1316,50 +1505,69 @@ class LineFollower(Node):
                 float(self.get_parameter('zone_max_approach_sec').value):
             self.get_logger().warn(f'[ZONE] {self.zone_target} approach timed out')
             self.zone_visited[self.zone_target] = now
-            self.zone_state = 'IDLE'
-            self.zone_target = None
+            self._zone_reset()
             return False
 
-        # Arrival test 1 — PRIMARY.  The QR only says which building and which
-        # side; the LIDAR measures the distance.  We stop when the perpendicular
-        # range on that side has closed to the width of the road, as measured
-        # live by edge_vectors.  Both quantities are measured every frame, so
-        # nothing here depends on the map, on a coordinate, or on how big the QR
-        # is printed.
+        # Arrival test 1 — FALLBACK, for an approach with no usable QR range fix.
+        # Stop when the perpendicular range on the target side has closed to the
+        # width of the road as measured live by edge_vectors.  This is a weak
+        # test and is no longer primary: the zone marker is the sign board, which
+        # has no collision geometry at all, so what the lidar actually finds is
+        # the office or hospital parked behind it — a metre or more past the
+        # point we want, at an offset that depends on how that building happens
+        # to be placed in this particular map.
         lateral = self._side_obstacle_distance(self.zone_side)
         width = self.lane_width_m if self.lane_width_m is not None else float(
             self.get_parameter('zone_default_road_width').value)
         reason = None
 
         is_hospital = bool(self.zone_target and self.zone_target.startswith('HOSPITAL'))
-        # --- CAMERA (SHADOW) STOP DISABLED — LIDAR-ONLY TEST -----------------
-        # Hospitals normally stop shadow-first, with the lidar armed only as a
-        # 7 s fallback.  For this test the lidar is armed immediately on every
-        # building and the shadow trigger below is commented out.  Restore the
-        # commented lines to bring the camera stop back.
-        use_lidar  = True
-        use_shadow = False
-        # split = bool(self.get_parameter('zone_split_by_type').value)
-        # use_lidar  = (not split) or (not is_hospital)
-        # use_shadow = (not split) or is_hospital
-        # # Hospital approaches are shadow-first.  If the roof shade never appears,
-        # # arm the lidar rather than sail past the building.
-        # if is_hospital and not use_lidar:
-        #     elapsed = (now - self.zone_t0).nanoseconds / 1e9
-        #     if elapsed > float(self.get_parameter('zone_hospital_lidar_fallback_sec').value):
-        #         use_lidar = True
+        # Hospitals stop shadow-first (the roof overhang reliably throws a shade
+        # band across the road), with the lidar armed only as a fallback if the
+        # shadow never appears.  Patients have no roof overhang, so they stop on
+        # the lidar trigger directly.
+        split = bool(self.get_parameter('zone_split_by_type').value)
+        use_lidar  = (not split) or (not is_hospital)
+        use_shadow = (not split) or is_hospital
+        # Hospital approaches are shadow-first.  If the roof shade never appears,
+        # arm the lidar rather than sail past the building.
+        if is_hospital and not use_lidar:
+            elapsed = (now - self.zone_t0).nanoseconds / 1e9
+            if elapsed > float(self.get_parameter('zone_hospital_lidar_fallback_sec').value):
+                use_lidar = True
+
+        prog = self._zone_fix_progress()
+        self.pub_zone_to_go.publish(Float32(data=float('nan') if prog is None else float(prog[0])))
+        self.pub_zone_range.publish(Float32(data=float('nan') if prog is None else float(prog[1])))
 
         self._zone_dbg = getattr(self, '_zone_dbg', 0) + 1
         if self._zone_dbg % 10 == 0:      # so the approach can be traced
             self.get_logger().info(
                 f'[ZONE:{self.zone_target}/{self.zone_side}] '
+                f'fix={"none" if prog is None else f"to_go={prog[0]:+.2f} rng={prog[1]:.2f} n={len(self.zone_fixes)}"} '
                 f'lidar_abeam={"none" if lateral is None else f"{lateral:.2f}"} '
                 f'road_width={"none" if width is None else f"{width:.2f}"} '
                 f'rays={self._side_ray_count(self.zone_side)} '
                 f'centre_off={self._fmt_centre_off(lateral, width)} '
                 f'shadow={"none" if self.shadow_distance is None else f"{self.shadow_distance:.2f}"}')
 
-        if use_lidar and lateral is not None and width is not None:
+        # Arrival test 0 — PRIMARY, and the only one that is map-portable by
+        # construction.  The sign board has been pinned as a point in the odom
+        # frame; stop when it comes abeam of the rover's current heading, or when
+        # we are inside the fix radius (covers a fix whose bearing was poor).
+        if prog is not None:
+            to_go, rng = prog
+            lead = (float(self.get_parameter('zone_stop_lead_m').value)
+                    + max(0.0, self.target_speed)
+                    * float(self.get_parameter('zone_stop_lead_sec').value))
+            if to_go <= lead:
+                reason = (f'QR-FIX: board abeam (to_go={to_go:+.2f} m, '
+                          f'lead={lead:.2f} m, range={rng:.2f} m, '
+                          f'n={len(self.zone_fixes)})')
+            elif rng <= float(self.get_parameter('zone_fix_radius_m').value):
+                reason = f'QR-FIX: inside {rng:.2f} m of the board'
+
+        if reason is None and use_lidar and lateral is not None and width is not None:
             gate = width + float(self.get_parameter('zone_width_tol').value)
             if lateral <= gate:
                 if not bool(self.get_parameter('zone_center_stop').value):
@@ -1378,27 +1586,27 @@ class LineFollower(Node):
         # Hospital roof shadow — the brute-force trigger.  The roof overhang
         # throws a band of shade across the road right at the building, so a
         # band appearing within zone_shadow_stop_m is a hard stop.
-        # COMMENTED OUT for the lidar-only test (see use_shadow above).
-        # if (reason is None and use_shadow
-        #         and bool(self.get_parameter('zone_shadow_enable').value)
-        #         and is_hospital
-        #         and self.shadow_distance is not None
-        #         and self.shadow_distance <= float(
-        #             self.get_parameter('zone_shadow_stop_m').value)):
-        #     reason = f'SHADOW: hospital roof shade {self.shadow_distance:.2f} m ahead'
+        if (reason is None and use_shadow
+                and bool(self.get_parameter('zone_shadow_enable').value)
+                and is_hospital
+                and self.shadow_distance is not None
+                and self.shadow_distance <= float(
+                    self.get_parameter('zone_shadow_stop_m').value)):
+            reason = f'SHADOW: hospital roof shade {self.shadow_distance:.2f} m ahead'
 
-        # Arrival test 2 — BACKSTOP ONLY, and deliberately late.
-        # When the QR is still readable the building is still AHEAD of us, so the
-        # abeam sector is empty ground and test 1 cannot fire yet.  Losing the
-        # QR must NOT stop us - it means "keep creeping, the building is about to
-        # come alongside".  Only if the lidar has still said nothing after
-        # zone_backstop_sec do we stop on the camera cue alone, which covers
-        # buildings that give no lateral return at all.
-        if reason is None and self.qr_was_clipping and self.qr_last_time is not None:
-            gone = (now - self.qr_last_time).nanoseconds / 1e9
-            if gone > float(self.get_parameter('zone_backstop_sec').value):
-                reason = (f'BACKSTOP: no trigger fired; QR vanished '
-                          f'{gone:.1f} s ago')
+        # Arrival test 3 — BACKSTOP ONLY, for an approach that never yielded a
+        # usable pixel box.  Losing the QR does NOT mean "stop": it means the
+        # board has climbed out of the top of frame, which the pinhole geometry
+        # puts at a fixed 2.27 m short of it.  So run that distance off the
+        # ODOMETER rather than a stopwatch — a timer stops wherever the creep
+        # speed happens to have carried us.
+        if reason is None and self.qr_was_clipping and \
+                self.zone_odom_at_last_qr is not None:
+            gone_m = math.hypot(self.current_x - self.zone_odom_at_last_qr[0],
+                                self.current_y - self.zone_odom_at_last_qr[1])
+            if gone_m > float(self.get_parameter('zone_backstop_m').value):
+                reason = (f'BACKSTOP: no trigger fired; {gone_m:.2f} m run since '
+                          f'the QR clipped out of frame')
 
         if reason:
             self.zone_state = 'HOLD'
@@ -1464,9 +1672,13 @@ class LineFollower(Node):
             and not mm.hold_position
             and self.zone_state != 'HOLD'
         )
-        # Never arm recovery into a cone: a front obstacle stop is deliberate
-        # (the emergency brake owns the throttle until the path clears).
-        if not eligible or abs(self.target_speed) > 0.05 or obstacle_present:
+        # obstacle_present is intentionally NOT part of this gate. A front-brake
+        # stop pinned by a static obstacle would otherwise reset _stuck_since on
+        # every tick forever, since front_distance cannot recover without the
+        # rover moving. Phase 1 always reverses (moving away from a frontal
+        # obstacle, which is safe); Phase 2 below still independently refuses to
+        # floor speed forward while obstacle_present is true.
+        if not eligible or abs(self.target_speed) > 0.05:
             self._stuck_since = None
             return False
         if self._stuck_since is None:
@@ -1696,6 +1908,12 @@ class LineFollower(Node):
         self.omega_meas = float(message.twist.twist.angular.z)
         self.current_x = float(message.pose.pose.position.x)
         self.current_y = float(message.pose.pose.position.y)
+        # Yaw is what turns a camera bearing into an odom-frame point, and what
+        # keeps "abeam" meaningful while the rover is still cornering.
+        q = message.pose.pose.orientation
+        self.current_yaw = math.atan2(
+            2.0 * (q.w * q.z + q.x * q.y),
+            1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         self.last_odom_time = self.get_clock().now()
 
     def intersection_callback(self, message: Bool) -> None:
