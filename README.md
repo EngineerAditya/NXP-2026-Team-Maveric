@@ -17,53 +17,71 @@ Team Maveric developed a ROS 2 autonomy stack for NXP's MR-B3RB. The competition
 
 *Team Maveric at the Bengaluru Regional Finale, August 24, 2026.*
 
+## The solution at a glance
+
+Team Maveric built an autonomous ambulance rover. It looked for the taped road, chose the right branch at each junction, and slowed to stop at the building it was looking for. Think of it as two questions running in parallel. **Where am I going?** The current mission, road signs, and QR codes answer that. **How do I get there from here?** The lane camera, LiDAR, and wheel odometry help decide how much to steer, how fast to go, and when to stop.
+
+```mermaid
+flowchart TD
+    Target["Mission picks the next building"] --> Turn["Read the sign and pick its arrow"]
+    Camera["Camera sees the lane tape"] --> Path["Trace a short path through the lane"]
+    Turn --> Path
+    Path --> Drive["Choose steering and speed"]
+    Sensors["LiDAR measures clearance and odometry tracks movement"] --> Drive
+    Drive --> Rover["Drive the rover and read the sensors again"]
+    Rover --> Camera
+    Rover --> QR["Check the building QR as the rover approaches"]
+    QR -->|Target confirmed and zone reached| Stop["Slow down and hold at the building"]
+    Stop -->|More deliveries| Target
+    Stop -->|Mission complete| Park["Locate the bay and park"]
+```
+
 ## Watch the physical rover
 
-![Short loop of Team Maveric's MR-B3RB following the taped course](media/rover-run-preview.gif)
+[![Still from Team Maveric's full rover run](media/rover-run-preview.jpg)](media/rover-run.webm?raw=true)
 
-[Watch the full rover run (1:42)](media/rover-run.webm?raw=true)
-
-## What I worked on
-
-I'm Aditya Sinha, part of **Team Maveric**. My regional commits show three pieces I worked on:
-
-- **Mission sequencing and junction turns.** I added the logic that tracks which building the rover is looking for, handles the server handshake, and uses the current destination's arrow to choose a turn. [Mission and junction commit](https://github.com/EngineerAditya/NXP-2026-Team-Maveric/commit/fd65fef)
-- **Reading signboards.** I updated the reader to separate the panels on a sign and vote across several camera frames before accepting a direction. [Signboard commit](https://github.com/EngineerAditya/NXP-2026-Team-Maveric/commit/92fd14d)
-- **Stopping at a building.** I iterated on how the rover uses LiDAR to recognize a stop zone and estimate the road width when the lane reading drops out. [LiDAR zone-stop commit](https://github.com/EngineerAditya/NXP-2026-Team-Maveric/commit/7be0ed1)
+[Open the full rover run (1:42, 30 fps)](media/rover-run.webm?raw=true). The preview above is a still from the recording. The full clip preserves the original frame cadence and is seekable in a video player.
 
 ## Regionals in Gazebo
 
-NXP set up a virtual city with black-bordered roads, crossroads, obstacles, and buildings with QR codes. Our simulated rover played the role of an ambulance. It had to find a patient, tell the competition's Municipality Server when it reached the pickup zone, and use the server's hospital assignment to choose where to go next. Two decoy hospitals made it important to verify the QR before reporting a delivery. After the deliveries, parking was a bonus. [NXP's regional challenge and scoring](https://github.com/NXP-Robotics/NXP_CUP_INDIA_2026#autonomous-medical-response-challenge-description)
+NXP built a virtual city with bordered roads, junctions, obstacles, patient buildings, real hospitals, and decoy hospitals. The rover had to collect a patient, ask the competition's Municipality Server which hospital to go to, and report delivery from the correct zone. It then repeated the process for the remaining patients. The camera and LiDAR ran in Gazebo, and the navigation and mission logic ran as ROS 2 nodes. [NXP's challenge and scoring](https://github.com/NXP-Robotics/NXP_CUP_INDIA_2026#autonomous-medical-response-challenge-description)
 
-Here's what a leg of the mission looked like in Team Maveric's regional code:
+- **Follow the road.** We projected the camera view onto a top-down view of the ground, found the dark road borders, and turned the corridor between them into a curved path for the steering controller. LiDAR helped the rover react to objects the lane camera could see only as interruptions in the road.
+- **Route one junction at a time.** Each overhead board maps several building letters to arrows. We detected the sign, straightened its panels in the image, and combined readings across frames. The mission manager picked the arrow for the active destination and sent that turn intent to lane tracking. After the turn, the next board could guide the next junction.
+- **Treat pickup and delivery as a sequence.** A QR scan identifies a building. The rover checks it against the target and waits until it reaches the stop zone to report arrival. The regional controller acknowledges server messages, retries a report when an acknowledgment is missing, and can inch forward once if the server rejects its position. An assigned hospital changes the active destination, so the same camera and steering loop can take the rover through the next leg.
 
-1. **Find the road.** Use the camera to look down at the road, pick out the dark lane borders, and trace a short path between them. The steering controller follows that path and LiDAR checks for obstacles.
-2. **Pick a turn.** Each signboard lists arrows for several destinations. The rover reads the board over several frames, looks up the arrow for the building it's currently seeking, and uses it to guide the lane tracker through the junction.
-3. **Identify the building and stop.** The camera decodes the QR. The controller checks that the code matches the target and waits until the rover is holding in the zone before reporting arrival.
-4. **Get the next destination.** The rover acknowledges server messages, follows the assigned route, and uses the same checks at the hospital. If an acknowledgment goes missing, it can retry the message. If the server rejects the rover's position, the regional code can edge further into the zone and try once more.
-
-[Browse the pre-regional code](https://github.com/EngineerAditya/NXP-2026-Team-Maveric/tree/46e42730d2391737cd296e54984e787a9d37a68c)
+[Explore the pre-regional ROS 2 workspace](https://github.com/EngineerAditya/NXP-2026-Team-Maveric/tree/46e42730d2391737cd296e54984e787a9d37a68c)
 
 ## Finals on the physical MR-B3RB
 
 ![NXP MR-B3RB rover from the official hardware guide](https://396338415-files.gitbook.io/~/files/v0/b/gitbook-x-prod.appspot.com/o/spaces%2FU93yDWZcgjXGgsC1Duqv%2Fuploads%2Fo3TN2fdZQOo3du7bMbD4%2Fimage.png?alt=media&token=2c8e59a8-06fc-4e62-ad61-470cf0ec0a1d)
 
-*MR-B3RB platform photo from [NXP's hardware guide](https://nxp.gitbook.io/mr-b3rb). The clip above shows Team Maveric's rover on the course.*
+*The MR-B3RB platform from [NXP's GitBook](https://nxp.gitbook.io/mr-b3rb). The run above shows Team Maveric's rover on the course.*
 
-The final put the work on a real rover and taped track. A camera looked for the road, signs, and QR markers. LiDAR measured nearby obstacles and walls. Odometry told the controller how the rover had moved since the last reading. Our ROS 2 software turned those inputs into steering and throttle commands for Cerebri, the rover's vehicle-control layer. [NXP platform guide](https://nxp.gitbook.io/mr-b3rb) · [Finals brief](https://docs.google.com/document/d/1hkb_IOLPA6_Rq7vYXgcgpfxfOpnzx1sM/edit#heading=h.l9ebrp5qwpbd)
+The same responsibilities carried over to hardware, but the inputs now came from a moving camera, real tape and lighting, a physical LiDAR, and wheel-derived odometry. ROS 2 carried the sensor readings between nodes. The controller published a steering and throttle command to Cerebri, the rover's vehicle-control layer, then used the next sensor readings to correct the next command. [NXP hardware guide](https://nxp.gitbook.io/mr-b3rb) · [Finals brief](https://docs.google.com/document/d/1hkb_IOLPA6_Rq7vYXgcgpfxfOpnzx1sM/edit#heading=h.l9ebrp5qwpbd)
 
-### How the physical rover worked
+### 1. Read the lane and draw a path
 
-**It followed the tape a little at a time.** The camera node uses calibration to estimate where the tape lies on the ground and fits a short, smooth path through the visible lane. Working with the road immediately ahead keeps a distant bend from tugging the rover away from the straight it's on. The steering controller looks ahead on that curve and corrects for how far off-center the rover is and which way it's pointing. It reduces speed when the road bends or the lane estimate becomes uncertain. [Lane tracker](src/b3rb_ros_line_follower/b3rb_ros_line_follower/b3rb_ros_edge_vectors.py) · [Steering and speed](src/b3rb_ros_line_follower/b3rb_ros_line_follower/b3rb_ros_line_follower.py)
+The lane node captures the newest frame and isolates the tape. The final package supports black and red tape and uses local contrast for the black-tape mask. It traces the corridor near-to-far, uses camera calibration to turn image points into ground coordinates, and fits a short Bézier path. Keeping the path local stops a distant corner from pulling the rover off the straight it's still following. At a junction, the selected turn nudges the corridor search toward the right branch. Lane confidence gives the controller a measure of how much road was visible. [Lane perception](src/b3rb_ros_line_follower/b3rb_ros_line_follower/b3rb_ros_edge_vectors.py)
 
-**It read a sign, then picked a lane through the junction.** The sign node can use the included YOLO model through OpenCV. It also has two image-processing approaches that find and read panels on a green board. Each method builds its own vote over several frames. Once the mission logic has a stable arrow for its target, it passes the turn to the lane tracker, which favors the appropriate branch through the junction. [Sign reader](src/b3rb_ros_line_follower/b3rb_ros_line_follower/b3rb_ros_object_recog.py) · [YOLO inference](src/b3rb_ros_line_follower/b3rb_ros_line_follower/sign_yolo.py)
+### 2. Convert the path into wheel movement
 
-**It checked where it was before stopping.** The QR tells the rover which building it sees. The marker's position and apparent size help estimate how close it is, while recent motion and LiDAR readings help decide when to slow and hold in the zone. LiDAR also feeds a separate front-distance brake check. If the camera path gets too old, the drive loop zeros the regular path-following command. [QR detector](src/b3rb_ros_line_follower/b3rb_ros_line_follower/b3rb_ros_qr_detector.py) · [Zone-stop logic](src/b3rb_ros_line_follower/b3rb_ros_line_follower/b3rb_ros_line_follower.py#L2772)
+A Stanley-style steering controller combines the error in the rover's heading with how far it is from the center of the path. The speed controller slows for sharper curves, poor lane confidence, or a larger tracking error. The drive loop sends updates at 20 Hz. LiDAR contributes a steering correction around obstacles and a separate front-distance brake check. If the camera stops providing a fresh path, the normal lane-following command goes to zero. The code also contains a bounded reverse-and-turn recovery for getting unstuck. [Steering, speed, and drive loop](src/b3rb_ros_line_follower/b3rb_ros_line_follower/b3rb_ros_line_follower.py#L2985)
 
-**There was a separate plan for parking.** The lane camera also looks for the cones marking a bay. The parking planner combines cone positions with odometry to estimate the bay's direction. When the mission enters parking mode, the planner takes over steering and throttle for the approach, turn-in, and final positioning. [Parking planner](src/b3rb_ros_line_follower/b3rb_ros_line_follower/b3rb_ros_parking.py)
+### 3. Read the route without reacting to one bad frame
 
-### Reading the archived code
+The final sign reader can run the bundled YOLO model via OpenCV and has two classical vision readers that locate a green sign and interpret its panels. Each reader collects its own evidence over time. A candidate direction must persist before the node publishes it. The mission logic takes the arrow for the current target and passes it back to lane tracking. This turns “hospital X is left” into an actual curve through the left branch. [Signboard reader](src/b3rb_ros_line_follower/b3rb_ros_line_follower/b3rb_ros_object_recog.py) · [YOLO model reader](src/b3rb_ros_line_follower/b3rb_ros_line_follower/sign_yolo.py)
 
-The [launch file](src/b3rb_ros_line_follower/launch/run_b3rb.launch.py) starts the sign and QR readers, then lane perception, then the drive controller. The [ROS 2 package](src/b3rb_ros_line_follower/) includes the sign model and tests. The [pre-regional snapshot](https://github.com/EngineerAditya/NXP-2026-Team-Maveric/tree/46e42730d2391737cd296e54984e787a9d37a68c) is the place to read the Gazebo controller and its live Municipality Server exchange.
+### 4. Separate recognizing a building from stopping at it
 
-The finals export is a competition archive and needs a clean controller file before it can run. The [supplied controller](src/b3rb_ros_line_follower/b3rb_ros_line_follower/b3rb_ros_line_follower.py#L1357) contains a syntax error where two versions were joined. The server methods in that export only log messages. The walkthrough above describes the behavior visible in the source, including the zone-stop and parking logic in the latter portion of the file.
+The QR node publishes both the location code and the observed geometry of the marker. A repeated matching code tells the mission which building is ahead. The marker's bearing and apparent size, combined with odometry and nearby LiDAR geometry, help estimate how far the rover still has to travel. The zone controller can reduce to a crawl, then hold the rover at the target. This keeps an early QR read from being mistaken for an arrival. [QR detector](src/b3rb_ros_line_follower/b3rb_ros_line_follower/b3rb_ros_qr_detector.py) · [Zone approach and hold](src/b3rb_ros_line_follower/b3rb_ros_line_follower/b3rb_ros_line_follower.py#L2772)
+
+### 5. Leave the lane and park
+
+The camera also detects the cones at the bay. The parking planner combines cone positions with odometry to estimate where the bay is and which way it points. Once the mission enters parking mode, the parking planner takes over steering and speed. It searches for the bay, lines up, turns in, and advances into the final position. [Cone detection and parking planner](src/b3rb_ros_line_follower/b3rb_ros_line_follower/b3rb_ros_parking.py)
+
+## Reading the competition archive
+
+The [final ROS 2 package](src/b3rb_ros_line_follower/) includes the model, nodes, launch file and tests. The [regional snapshot](https://github.com/EngineerAditya/NXP-2026-Team-Maveric/tree/46e42730d2391737cd296e54984e787a9d37a68c) contains the Gazebo workspace and the implemented Municipality Server exchange.
+
+The final upload preserves the supplied export. The [controller file](src/b3rb_ros_line_follower/b3rb_ros_line_follower/b3rb_ros_line_follower.py#L1357) has a syntax error where two versions were joined, and the server methods in that export log calls. Running that snapshot requires a clean controller source. The breakdown above follows the implementation visible in the archive, including the zone and parking logic after the splice.
