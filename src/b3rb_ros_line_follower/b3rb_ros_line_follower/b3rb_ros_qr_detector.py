@@ -72,7 +72,7 @@ class QRDetector(Node):
         # Subscription for camera images.
         self.subscription_camera = self.create_subscription(
             CompressedImage,
-            '/camera/image_raw/compressed',
+            '/camera/image_raw',
             self.camera_image_callback,
             10)
 
